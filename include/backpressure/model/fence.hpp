@@ -86,9 +86,14 @@ struct Fence {
     return expires_at != kNoTick && now > expires_at;
   }
 
-  /// Strength used to pick the governing fence at a resource.
+  /// Strength used to pick the governing fence at a resource. Refused ingress
+  /// outranks refused egress: pressure that may not be applied here cannot
+  /// travel further from here either, so no refusal is lost.
   [[nodiscard]] constexpr int strength() const noexcept {
-    return kind == FenceKind::Barrier ? 2 : 1;
+    if (kind == FenceKind::Barrier) {
+      return 3;
+    }
+    return kind == FenceKind::RefuseIngress ? 2 : 1;
   }
 };
 

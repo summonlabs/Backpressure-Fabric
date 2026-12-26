@@ -107,8 +107,20 @@ class Journal {
                                             const JournalLimits& limits,
                                             bool create_if_missing);
 
+  /// Replay an existing journal without creating, repairing or cutting anything.
+  /// The result is closed: it can be read and not written.
+  [[nodiscard]] static Result<Journal> inspect(const std::string& path,
+                                               const JournalLimits& limits);
+
+  /// Hands one record to the operating system. A record that was refused leaves
+  /// nothing behind.
   [[nodiscard]] Status append(RecordType type, Tick tick, Epoch epoch,
                               std::span<const std::byte> payload);
+
+  /// append() followed by sync(). When either fails the record is taken back, so
+  /// that a refused record neither returns after a restart nor hides later ones.
+  [[nodiscard]] Status append_durable(RecordType type, Tick tick, Epoch epoch,
+                                      std::span<const std::byte> payload);
   [[nodiscard]] Status flush();
   [[nodiscard]] Status sync();
 
@@ -126,8 +138,11 @@ class Journal {
 
  private:
   [[nodiscard]] Status open_handle(bool for_append);
-  [[nodiscard]] Status write_header();
-  [[nodiscard]] Result<std::size_t> replay_file();
+  [[nodiscard]] Result<std::size_t> replay_file(bool repair);
+  /// Open the file again, cut off what stands behind the last accepted record
+  /// and continue there. On failure the next append tries again.
+  [[nodiscard]] Status reopen_at_end();
+  [[nodiscard]] Status require_handle();
 
   std::string path_;
   JournalLimits limits_{};
@@ -136,6 +151,7 @@ class Journal {
   JournalStats stats_{};
   std::uint64_t file_bytes_ = 0;
   std::size_t retained_bytes_ = 0;
+  bool reopen_needed_ = false;
 };
 
 }  // namespace backpressure

@@ -3,11 +3,11 @@
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "backpressure/backpressure.hpp"
@@ -30,6 +30,32 @@ void print_usage() {
       "  store-inspect <directory>   replay and describe a durable state directory\n"
       "  help                        print this message\n",
       std::string(kVersionString).c_str());
+}
+
+int usage_error(const char* reason, const std::string& argument) {
+  std::fprintf(stderr, "%s: %s\n", reason, argument.c_str());
+  print_usage();
+  return 2;
+}
+
+/// Output that nobody received is no success.
+int finished(int code) {
+  if (std::fflush(stdout) == 0 && std::ferror(stdout) == 0) {
+    return code;
+  }
+  std::fprintf(stderr, "the output could not be written\n");
+  return code == 0 ? 1 : code;
+}
+
+/// Runs a command that takes no arguments.
+int run_plain(int (*command)(), const std::vector<std::string>& arguments) {
+  return arguments.empty() ? finished(command())
+                           : usage_error("unknown argument", arguments.front());
+}
+
+int command_help() {
+  print_usage();
+  return 0;
 }
 
 int command_version() {
@@ -238,12 +264,19 @@ std::string render_outcome(const PropagationOutcome& outcome) {
   return out;
 }
 
-int command_bench(int argc, char** argv) {
+int command_bench(const std::vector<std::string>& arguments) {
   std::size_t case_limit = 0;
-  for (int i = 2; i < argc; ++i) {
-    const std::string arg = argv[i];
-    if (arg.rfind("--cases=", 0) == 0) {
-      case_limit = static_cast<std::size_t>(std::strtoul(arg.substr(8).c_str(), nullptr, 10));
+  for (const std::string& arg : arguments) {
+    if (arg.rfind("--cases=", 0) != 0) {
+      return usage_error("unknown argument", arg);
+    }
+    if (case_limit != 0) {
+      return usage_error("repeated option", arg);
+    }
+    const char* const end = arg.data() + arg.size();
+    const std::from_chars_result parsed = std::from_chars(arg.data() + 8, end, case_limit);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || case_limit == 0) {
+      return usage_error("--cases needs a positive number", arg);
     }
   }
   BenchConfig config;
@@ -270,17 +303,21 @@ int command_bench(int argc, char** argv) {
 int command_store_inspect(const std::string& directory) {
   DurableConfig config;
   config.directory = directory;
-  Result<DurableStore> store = DurableStore::open(config);
+  // Describes the store and changes nothing in it, also while its owner is running.
+  const Result<DurableStore> store = DurableStore::inspect(config);
   if (!store.ok()) {
-    std::fprintf(stderr, "cannot open state directory: %s\n", to_string(store.status().code()));
+    std::fprintf(stderr, "cannot inspect state directory: %s%s\n",
+                 store.status().code() == ErrorCode::NotFound ? "no durable state there, " : "",
+                 to_string(store.status().code()));
     return 1;
   }
   const RecoveredState& state = store.value().state();
   std::printf("journal records      : %llu\n",
               static_cast<unsigned long long>(state.records_replayed));
-  std::printf("discarded tail       : %llu\n",
-              static_cast<unsigned long long>(state.corrupt_records));
-  std::printf("repaired on open     : %s\n", state.journal_repaired ? "yes" : "no");
+  std::printf("damaged tail         : %s\n",
+              state.corrupt_records != 0
+                  ? "yes, nothing behind the last intact record can be read (left unchanged)"
+                  : "no");
   std::printf("previous epoch       : %llu\n",
               static_cast<unsigned long long>(state.previous_epoch.value()));
   std::printf("epoch in force       : %llu\n",
@@ -318,11 +355,12 @@ int command_selftest() {
     const char* name;
     std::uint32_t magnitude_milli;
     std::uint64_t issued_at;
+    bool is_replay;
   };
   const Step steps[3] = {
-      {"initial", 92000u, 10u},
-      {"replay", 92000u, 10u},
-      {"lower", 20000u, 40u},
+      {"initial", 92000u, 10u, false},
+      {"replay", 92000u, 10u, true},
+      {"lower", 20000u, 40u, false},
   };
 
   std::printf("selftest: bounded propagation over a cyclic demo topology\n\n");
@@ -365,7 +403,10 @@ int command_selftest() {
                 static_cast<unsigned long long>(outcome.counters.signals_idempotent),
                 static_cast<unsigned long long>(outcome.counters.nodes_settled),
                 static_cast<unsigned long long>(outcome.counters.loop_preventions));
-    if (!outcome.status.ok()) {
+    const std::uint64_t replayed = step.is_replay ? 1u : 0u;
+    if (!outcome.status.ok() || outcome.counters.signals_idempotent != replayed ||
+        outcome.counters.signals_accepted != 1u - replayed ||
+        outcome.nodes.empty() != step.is_replay) {
       ok = false;
     }
     for (const NodeOutcome& node : outcome.nodes) {
@@ -386,28 +427,31 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string command = argv[1];
+  const std::vector<std::string> arguments(argv + 2, argv + argc);
   if (command == "version" || command == "--version") {
-    return command_version();
+    return run_plain(command_version, arguments);
   }
   if (command == "help" || command == "--help" || command == "-h") {
-    print_usage();
-    return 0;
+    return run_plain(command_help, arguments);
   }
   if (command == "selftest") {
-    return command_selftest();
+    return run_plain(command_selftest, arguments);
   }
   if (command == "explain") {
-    return command_explain();
+    return run_plain(command_explain, arguments);
   }
   if (command == "bench") {
-    return command_bench(argc, argv);
+    return finished(command_bench(arguments));
   }
   if (command == "store-inspect") {
-    if (argc < 3) {
+    if (arguments.empty() || arguments.front().empty()) {
       std::fprintf(stderr, "store-inspect requires a directory\n");
       return 2;
     }
-    return command_store_inspect(argv[2]);
+    if (arguments.size() > 1) {
+      return usage_error("unknown argument", arguments[1]);
+    }
+    return finished(command_store_inspect(arguments.front()));
   }
   std::fprintf(stderr, "unknown command: %s\n", command.c_str());
   print_usage();

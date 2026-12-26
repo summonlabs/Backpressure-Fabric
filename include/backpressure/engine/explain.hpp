@@ -179,6 +179,10 @@ struct EngineCounters {
   std::uint32_t peak_depth = 0;
 };
 
+/// Folds every counter of a decision into \p b. The ledger-wide eviction total
+/// is left out: it describes the ledger, and a plan and its commit differ in it.
+void digest_counters(DigestBuilder& b, const EngineCounters& c) noexcept;
+
 /// Full explanation of one accepted signal's propagation.
 struct PropagationExplanation {
   PropagationId id{};

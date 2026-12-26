@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <limits>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace backpressure {
@@ -64,6 +66,21 @@ Status PropagationLedger::record_application(SourceId source, ResourceId resourc
   return Status::success();
 }
 
+Status PropagationLedger::reserve_applications(std::size_t fresh, bool plan_only) {
+  if (fresh <= application_capacity_ && applications_.size() <= application_capacity_ - fresh) {
+    return Status::success();
+  }
+  if (!plan_only) {
+    ++application_rejections_;
+  }
+  return Status::error(ErrorCode::LimitExceeded, "application ledger",
+                       static_cast<std::uint64_t>(applications_.size()));
+}
+
+void PropagationLedger::release_application(SourceId source, ResourceId resource) {
+  applications_.erase(SourceResourceKey{source, resource});
+}
+
 PropagationLedger::DampingRecord PropagationLedger::damping(ResourceId target,
                                                             EdgeId edge) const {
   const auto it = damping_.find(EdgeTargetKey{target, edge});
@@ -110,7 +127,6 @@ struct TraversalState {
   std::uint32_t parent = kNoIndex;
   std::uint32_t parent_edge = kNoIndex;
   std::uint32_t cumulative_gain_q16 = kUnityGainQ16;
-  bool amplified = false;
 };
 
 struct QueueEntry {
@@ -122,11 +138,14 @@ struct QueueEntry {
   /// from the outcome without storing a path per queue entry.
   std::uint32_t parent = kNoIndex;
   std::uint32_t parent_edge = kNoIndex;
-  bool amplified = false;
+  /// Position in the order of discovery.
+  std::uint32_t sequence = 0;
 };
 
-/// Highest potential first, then fewest hops, then lowest resource index. The
-/// ordering is total, so traversal order never depends on hash iteration order.
+/// Highest potential first, then fewest hops, then lowest resource index. Of
+/// equal paths to one resource the first one found wins. The ordering is total,
+/// so neither the traversal order nor the winning path depends on hash iteration
+/// order or on what else happens to wait in the queue.
 struct QueueEntryLess {
   bool operator()(const QueueEntry& a, const QueueEntry& b) const noexcept {
     if (a.potential != b.potential) {
@@ -135,7 +154,10 @@ struct QueueEntryLess {
     if (a.depth != b.depth) {
       return a.depth > b.depth;
     }
-    return a.node > b.node;
+    if (a.node != b.node) {
+      return a.node > b.node;
+    }
+    return a.sequence > b.sequence;
   }
 };
 
@@ -150,9 +172,9 @@ struct NodeAccumulator {
   PropagationId best_propagation{};
   ResourceId parent{};
   EdgeId parent_edge{};
+  /// Every contribution: the aggregate and the ledger need all of them, only the
+  /// list in the outcome is bounded.
   std::vector<Contribution> contributions{};
-  bool contributions_truncated = false;
-  std::uint64_t contribution_count = 0;
   SuppressionReason blocked_reason = SuppressionReason::None;
   FenceId governing_fence{};
 };
@@ -237,6 +259,35 @@ struct Accumulators {
   return Magnitude::zero();
 }
 
+/// Pressure one source applies at a resource on its own: what the aggregate
+/// would be if no other source contributed.
+[[nodiscard]] Magnitude applied_by_source(const PropagationPolicy& policy,
+                                          const Contribution& c) noexcept {
+  const Magnitude own = policy.aggregation == AggregationRule::WeightedMax ? c.weighted : c.magnitude;
+  return own > policy.aggregation_ceiling ? policy.aggregation_ceiling : own;
+}
+
+/// Contribution whose record must not be lost: the strongest one.
+[[nodiscard]] const Contribution* primary_contribution(const PropagationPolicy& policy,
+                                                       const std::vector<Contribution>& cs) noexcept {
+  const Contribution* primary = nullptr;
+  for (const Contribution& c : cs) {
+    if (primary == nullptr || applied_by_source(policy, c) > applied_by_source(policy, *primary)) {
+      primary = &c;
+    }
+  }
+  return primary;
+}
+
+/// The declared severity, unless it overstates the magnitude under the policy
+/// that governs the decision.
+[[nodiscard]] Severity measured_severity(const PressureSignal& signal,
+                                         const PropagationPolicy& policy) noexcept {
+  const Severity measured =
+      severity_from_magnitude(signal.observation.magnitude(), policy.thresholds);
+  return signal.observation.severity() > measured ? measured : signal.observation.severity();
+}
+
 [[nodiscard]] bool is_stale_code(ErrorCode code) noexcept { return is_staleness(code); }
 
 }  // namespace
@@ -289,12 +340,13 @@ class Traversal {
     const Fence* origin_fence =
         ctx_.fences != nullptr ? ctx_.fences->governing(origin->id, now_) : nullptr;
 
+    // One hop is one record of the explanation path, so the path bound is a hop
+    // bound as well.
+    const std::uint32_t policy_hops = std::min(policy_.max_hops, policy_.max_path_records);
     const std::uint32_t authority_hops =
         signal.authority.max_hops_granted == 0u
-            ? policy_.max_hops
-            : (signal.authority.max_hops_granted < policy_.max_hops
-                   ? signal.authority.max_hops_granted
-                   : policy_.max_hops);
+            ? policy_hops
+            : std::min(signal.authority.max_hops_granted, policy_hops);
 
     std::uint32_t granted_gain = kUnityGainQ16;
     expl.amplification_granted = false;
@@ -335,15 +387,14 @@ class Traversal {
     const std::size_t n = state_.size();
     std::size_t visited = 0;
     std::size_t expansions = 0;
-    bool budget_stop = false;
+    bool settlement_stop = false;
     bool record_stop = false;
 
-    push_queue(origin_index, seed, 0u, kUnityGainQ16, false, kNoIndex, kNoIndex);
+    push_queue(origin_index, seed, 0u, kUnityGainQ16, kNoIndex, kNoIndex);
 
     while (!queue_.empty()) {
       if (visited >= static_cast<std::size_t>(policy_.max_visited)) {
-        ++counters.budget_exhaustions;
-        budget_stop = true;
+        settlement_stop = true;
         break;
       }
       const QueueEntry entry = queue_.top();
@@ -384,25 +435,29 @@ class Traversal {
 
       const auto outs = topo.out_edge_indices_at(entry.node);
 
-      if (entry.depth >= authority_hops) {
-        suppress_all(entry.node, entry.depth, SuppressionReason::MaxHops, counters, expl, truncated);
-        continue;
-      }
-
-      const Fence* node_fence =
-          ctx_.fences != nullptr ? ctx_.fences->governing(res->id, now_) : nullptr;
-      if (!res->can_forward()) {
-        acc.at(entry.node, res->id).blocked_reason = SuppressionReason::ProtectedBoundary;
+      // Boundaries and fences are evaluated before the hop budget: they are
+      // scope statements, and the outcome names them also at the last hop.
+      const DependencyEdge* arrival =
+          entry.parent_edge == kNoIndex ? nullptr : topo.edge_at(entry.parent_edge);
+      if (!res->can_forward() || (arrival != nullptr && arrival->is_barrier())) {
+        NodeAccumulator& na = acc.at(entry.node, res->id);
+        if (na.best_source == signal.source) {
+          na.blocked_reason = SuppressionReason::ProtectedBoundary;
+        }
         suppress_all(entry.node, entry.depth, SuppressionReason::ProtectedBoundary, counters, expl,
                      truncated);
         continue;
       }
-      if (node_fence != nullptr && node_fence->refuses_egress()) {
+      const Fence* node_fence = refusing_fence(res->id, true, Generation::unknown());
+      if (node_fence != nullptr) {
         NodeAccumulator& na = acc.at(entry.node, res->id);
         na.blocked_reason = SuppressionReason::Fenced;
         na.governing_fence = node_fence->id;
-        ++counters.fence_rejections;
         suppress_all(entry.node, entry.depth, SuppressionReason::Fenced, counters, expl, truncated);
+        continue;
+      }
+      if (entry.depth >= authority_hops) {
+        suppress_all(entry.node, entry.depth, SuppressionReason::MaxHops, counters, expl, truncated);
         continue;
       }
 
@@ -420,9 +475,16 @@ class Traversal {
           continue;
         }
         if (expansions >= static_cast<std::size_t>(policy_.max_expansions)) {
+          // No further edge is accepted, but the resources behind the edges that
+          // were accepted before still receive their pressure.
           reject(edge, entry.depth, SuppressionReason::ExpansionBudgetExhausted,
                  HopVerdict::Suppressed, counters, expl);
-          budget_stop = true;
+          continue;
+        }
+        const Fence* edge_fence = refusing_fence(res->id, true, edge->dependency_generation);
+        if (edge_fence != nullptr) {
+          acc.at(entry.node, res->id).governing_fence = edge_fence->id;
+          reject(edge, entry.depth, SuppressionReason::Fenced, HopVerdict::Fenced, counters, expl);
           continue;
         }
         if (edge_index < pin_present_.size() && pin_present_[edge_index] != 0u &&
@@ -439,6 +501,12 @@ class Traversal {
         if (edge->flags.has(EdgeFlagKind::RecoveryOnly)) {
           reject(edge, entry.depth, SuppressionReason::RecoveryOnlyEdge, HopVerdict::Suppressed,
                  counters, expl);
+          continue;
+        }
+
+        if (edge->flags.has(EdgeFlagKind::Provisional)) {
+          reject(edge, entry.depth, SuppressionReason::UnauthorizedScope,
+                 HopVerdict::Unauthorized, counters, expl);
           continue;
         }
 
@@ -467,9 +535,7 @@ class Traversal {
                  HopVerdict::Unauthorized, counters, expl);
           continue;
         }
-        const Fence* target_fence =
-            ctx_.fences != nullptr ? ctx_.fences->governing(edge->to, now_) : nullptr;
-        if (target_fence != nullptr && target_fence->refuses_ingress()) {
+        if (refusing_fence(edge->to, false, edge->dependency_generation) != nullptr) {
           reject(edge, entry.depth, SuppressionReason::Fenced, HopVerdict::Fenced, counters, expl);
           continue;
         }
@@ -484,16 +550,17 @@ class Traversal {
 
         Potential next = entry.potential.attenuated(edge->attenuation);
         std::uint32_t gain = entry.cumulative_gain_q16;
-        bool amplified = entry.amplified;
         if (edge->is_amplifying()) {
           if (!policy_.allow_amplification || !signal.authority.amplification_authorized) {
             reject(edge, entry.depth, SuppressionReason::AmplificationNotAuthorized,
                    HopVerdict::Unauthorized, counters, expl);
             continue;
           }
+          // Rounded up: a gain a fraction above the bound is above the bound.
           const std::uint64_t requested =
               (static_cast<std::uint64_t>(gain) *
-               static_cast<std::uint64_t>(edge->amplification.raw())) >>
+                   static_cast<std::uint64_t>(edge->amplification.raw()) +
+               0xFFFFu) >>
               16u;
           if (requested > static_cast<std::uint64_t>(granted_gain)) {
             reject(edge, entry.depth, SuppressionReason::AmplificationBudgetExhausted,
@@ -508,9 +575,6 @@ class Traversal {
           }
           next = amplified_potential.value();
           gain = static_cast<std::uint32_t>(requested);
-          amplified = true;
-          ++counters.amplifications;
-          expl.amplification_used = true;
         }
 
         if (next < floor_potential) {
@@ -527,13 +591,8 @@ class Traversal {
             if (elapsed < cooldown) {
               const Magnitude candidate = next.to_magnitude();
               const Magnitude previous = dr.magnitude;
-              const Magnitude required =
-                  Magnitude::from_raw_q16_saturating(static_cast<std::uint32_t>(
-                      std::min<std::uint64_t>(
-                          static_cast<std::uint64_t>(Magnitude::full().raw()),
-                          static_cast<std::uint64_t>(previous.raw()) +
-                              static_cast<std::uint64_t>(policy_.hysteresis_delta.raw()))));
-              if (candidate <= required) {
+              if (candidate <= previous ||
+                  candidate.raw() - previous.raw() < policy_.hysteresis_delta.raw()) {
                 reject(edge, entry.depth, SuppressionReason::HysteresisNotExceeded,
                        HopVerdict::Suppressed, counters, expl);
                 continue;
@@ -549,8 +608,9 @@ class Traversal {
           break;
         }
         if (!push_hop(res->id, edge->to, edge->id, entry.depth, edge->attenuation,
-                      edge->amplification, entry.potential, next, gain,
-                      amplified ? HopVerdict::Amplified : HopVerdict::Propagated,
+                      edge->is_amplifying() ? edge->amplification : Gain::unity(),
+                      entry.potential, next, gain,
+                      edge->is_amplifying() ? HopVerdict::Amplified : HopVerdict::Propagated,
                       SuppressionReason::None, expl)) {
           truncated = true;
           ++counters.record_truncations;
@@ -558,30 +618,57 @@ class Traversal {
           break;
         }
 
-        NodeAccumulator& from_acc = acc.at(entry.node, res->id);
-        from_acc.forwarded = true;
-        push_queue(to_index, next, entry.depth + 1u, gain, amplified, entry.node, edge_index);
+        push_queue(to_index, next, entry.depth + 1u, gain, entry.node, edge_index);
         ++fanout;
         ++expansions;
-        ++counters.hops_propagated;
       }
       if (record_stop) {
         break;
       }
-      if (budget_stop) {
-        break;
-      }
     }
 
-    (void)budget_stop;
     if (!flush_suppressions(expl)) {
       truncated = true;
       ++counters.record_truncations;
+    }
+    if (settlement_stop) {
+      retract_unsettled(counters, expl);
+    }
+    // Only edges that stay accepted count as crossed.
+    counters.hops_propagated += expl.hops.size();
+    for (const HopRecord& hop : expl.hops) {
+      acc.at(topo.index_of(hop.from), hop.from).forwarded = true;
+      if (hop.verdict == HopVerdict::Amplified) {
+        expl.amplification_used = true;
+        ++counters.amplifications;
+      }
     }
     return Status::success();
   }
 
  private:
+  /// Strongest live fence at \p resource that refuses pressure leaving it (or
+  /// entering it) over an edge of the given dependency generation. A fence bound
+  /// to one generation concerns only edges of that generation; asked with the
+  /// unknown generation, only unbound fences answer.
+  const Fence* refusing_fence(ResourceId resource, bool egress, Generation generation) const {
+    const Fence* best = nullptr;
+    if (ctx_.fences == nullptr) {
+      return best;
+    }
+    for (const Fence& f : ctx_.fences->fences()) {
+      if (f.resource != resource || f.expired_at(now_) ||
+          !(egress ? f.refuses_egress() : f.refuses_ingress()) ||
+          (f.dependency_generation.known() && f.dependency_generation != generation)) {
+        continue;
+      }
+      if (best == nullptr || f.strength() > best->strength()) {
+        best = &f;
+      }
+    }
+    return best;
+  }
+
   TraversalState& state_at(std::uint32_t index) {
     if (stamp_[index] != epoch_stamp_) {
       stamp_[index] = epoch_stamp_;
@@ -591,8 +678,7 @@ class Traversal {
   }
 
   void push_queue(std::uint32_t node, Potential potential, std::uint32_t depth,
-                  std::uint32_t gain, bool amplified, std::uint32_t parent,
-                  std::uint32_t parent_edge) {
+                  std::uint32_t gain, std::uint32_t parent, std::uint32_t parent_edge) {
     TraversalState& st = state_at(node);
     if (st.settled) {
       return;
@@ -604,14 +690,13 @@ class Traversal {
     entry.cumulative_gain_q16 = gain;
     entry.parent = parent;
     entry.parent_edge = parent_edge;
-    entry.amplified = amplified;
+    entry.sequence = discovered_++;
     queue_.push(entry);
     st.potential = potential;
     st.depth = depth;
     st.cumulative_gain_q16 = gain;
     st.parent = parent;
     st.parent_edge = parent_edge;
-    st.amplified = amplified;
   }
 
   void record_settlement(std::uint32_t index, ResourceId id, Potential potential,
@@ -641,12 +726,7 @@ class Traversal {
     c.weighted = weighted_magnitude(signal, c.magnitude);
     c.depth = depth;
     c.source_priority = signal.source_priority;
-    ++a.contribution_count;
-    if (a.contributions.size() < kMaxContributionsPerNode) {
-      a.contributions.push_back(c);
-    } else {
-      a.contributions_truncated = true;
-    }
+    a.contributions.push_back(c);
   }
 
   bool push_hop(ResourceId from, ResourceId to, EdgeId edge, std::uint32_t depth,
@@ -746,6 +826,31 @@ class Traversal {
     return ok;
   }
 
+  /// The settlement budget can cut off resources that accepted edges already led
+  /// to. No pressure is applied there, so those edges are reported as refused.
+  /// Each gives its hop record back, which always pays for the refusal records.
+  void retract_unsettled(EngineCounters& counters, PropagationExplanation& expl) {
+    const Topology& topo = *ctx_.topology;
+    std::vector<HopRecord> crossed;
+    crossed.reserve(expl.hops.size());
+    ResourceId from{};
+    for (const HopRecord& hop : expl.hops) {
+      if (state_at(topo.index_of(hop.to)).settled) {
+        crossed.push_back(hop);
+        continue;
+      }
+      if (hop.from != from) {
+        (void)flush_suppressions(expl);
+        from = hop.from;
+      }
+      ++record_budget_;
+      reject(topo.find_edge(hop.edge), hop.depth, SuppressionReason::VisitedBudgetExhausted,
+             HopVerdict::Suppressed, counters, expl);
+    }
+    (void)flush_suppressions(expl);
+    expl.hops = std::move(crossed);
+  }
+
   /// Move the aggregation window to a newly settled resource.
   bool begin_node(std::uint32_t node, PropagationExplanation& expl) {
     if (current_node_ == node) {
@@ -785,6 +890,7 @@ class Traversal {
   std::vector<TraversalState> state_;
   std::vector<std::uint32_t> stamp_;
   std::uint32_t epoch_stamp_ = 1u;
+  std::uint32_t discovered_ = 0;
   std::priority_queue<QueueEntry, std::vector<QueueEntry>, QueueEntryLess> queue_;
 };
 
@@ -793,6 +899,38 @@ class Traversal {
 // ===========================================================================
 // Outcome assembly
 // ===========================================================================
+
+namespace {
+
+void digest_node(DigestBuilder& b, const NodeOutcome& n) noexcept {
+  b.update_u64(n.resource.value());
+  b.update_u32(n.applied.raw());
+  b.update_u8(static_cast<std::uint8_t>(n.severity));
+  b.update_u32(n.strongest_single.raw());
+  b.update_bool(n.received);
+  b.update_bool(n.forwarded);
+  b.update_bool(n.recovery);
+  b.update_u32(n.best_depth);
+  b.update_u64(n.best_source.value());
+  b.update_u64(n.best_propagation.value());
+  b.update_u64(n.parent.value());
+  b.update_u64(n.parent_edge.value());
+  b.update_u64(n.contribution_count);
+  b.update_bool(n.contributions_truncated);
+  for (const Contribution& c : n.contributions) {
+    b.update_u64(c.source.value());
+    b.update_u64(c.propagation.value());
+    b.update_u64(c.signal.value());
+    b.update_u32(c.magnitude.raw());
+    b.update_u32(c.weighted.raw());
+    b.update_u32(c.depth);
+    b.update_u32(c.source_priority);
+  }
+  b.update_u8(static_cast<std::uint8_t>(n.blocked_reason));
+  b.update_u64(n.governing_fence.value());
+}
+
+}  // namespace
 
 void PropagationOutcome::finalize() noexcept {
   DigestBuilder b;
@@ -805,34 +943,149 @@ void PropagationOutcome::finalize() noexcept {
   b.update_u16(static_cast<std::uint16_t>(status.code()));
   b.update_bool(complete);
   b.update_u32(peak_depth);
+  b.update_u64(explanations.size());
   for (const PropagationExplanation& e : explanations) {
     b.update_digest(e.fingerprint);
   }
+  b.update_u64(rejections.size());
   for (const RejectionRecord& r : rejections) {
     b.update_u64(r.signal.value());
     b.update_u64(r.source.value());
     b.update_u16(static_cast<std::uint16_t>(r.status.code()));
   }
+  b.update_u64(nodes.size());
   for (const NodeOutcome& n : nodes) {
-    b.update_u64(n.resource.value());
-    b.update_u32(n.applied.raw());
-    b.update_bool(n.received);
-    b.update_bool(n.forwarded);
-    b.update_u32(n.best_depth);
-    b.update_u64(n.best_source.value());
-    b.update_u8(static_cast<std::uint8_t>(n.severity));
+    digest_node(b, n);
   }
+  b.update_u64(recovery_nodes.size());
   for (const NodeOutcome& n : recovery_nodes) {
-    b.update_u64(n.resource.value());
-    b.update_u32(n.applied.raw());
-    b.update_bool(n.recovery);
+    digest_node(b, n);
   }
-  b.update_u64(counters.signals_accepted);
-  b.update_u64(counters.signals_rejected);
-  b.update_u64(counters.hops_propagated);
-  b.update_u64(counters.hops_suppressed);
+  digest_counters(b, counters);
   fingerprint = b.finish();
 }
+
+// ===========================================================================
+// Ledger commit
+// ===========================================================================
+
+namespace {
+
+/// Cooldown in force on an edge; 0 when the edge is not damped or is gone.
+[[nodiscard]] Tick cooldown_of(const Topology& topo, const PropagationPolicy& policy,
+                               ResourceId target, EdgeId id) noexcept {
+  const DependencyEdge* edge = topo.find_edge(id);
+  return edge == nullptr || edge->to != target ? 0 : policy.effective_cooldown(edge->cooldown_ticks);
+}
+
+/// The strongest contribution of every resource must be recordable.
+[[nodiscard]] Status application_room(PropagationLedger& ledger, const PropagationPolicy& policy,
+                                      const Topology& topo, const Accumulators& acc,
+                                      bool plan_only) {
+  std::size_t fresh = acc.by_node.size();
+  if (ledger.application_count() + fresh > ledger.application_capacity()) {
+    fresh = 0;
+    for (const auto& pair : acc.by_node) {
+      const Contribution* primary = primary_contribution(policy, pair.second.contributions);
+      const Resource* resource = topo.resource_at(pair.first);
+      if (primary != nullptr && resource != nullptr &&
+          !applied_by_source(policy, *primary).is_zero() &&
+          !ledger.application(primary->source, resource->id).present) {
+        ++fresh;
+      }
+    }
+  }
+  return ledger.reserve_applications(fresh, plan_only);
+}
+
+/// Every crossing of a damped edge must be remembered, otherwise its cooldown
+/// would silently not hold. When the ledger is full, entries whose window has
+/// passed make room; \p crowded then restricts the commit to damped edges.
+[[nodiscard]] Status damping_room(PropagationLedger& ledger, const PropagationPolicy& policy,
+                                  const Topology& topo, const PropagationOutcome& outcome,
+                                  bool plan_only, bool& crowded) {
+  std::size_t crossings = 0;
+  for (const PropagationExplanation& expl : outcome.explanations) {
+    crossings += expl.hops.size();
+  }
+  if (ledger.damping_count() + crossings <= ledger.damping_capacity()) {
+    return Status::success();
+  }
+  crowded = true;
+  std::unordered_set<EdgeTargetKey, EdgeTargetKeyHash> damped;
+  for (const PropagationExplanation& expl : outcome.explanations) {
+    for (const HopRecord& hop : expl.hops) {
+      if (cooldown_of(topo, policy, hop.to, hop.edge) > 0) {
+        damped.insert(EdgeTargetKey{hop.to, hop.edge});
+      }
+    }
+  }
+  const Tick now = outcome.now;
+  const auto spent = [&](const EdgeTargetKey& key, const PropagationLedger::DampingRecord& record) {
+    const Tick elapsed = now > record.tick ? now - record.tick : 0;
+    return elapsed >= cooldown_of(topo, policy, key.target, key.edge);
+  };
+  std::size_t kept = 0;
+  ledger.for_each_damping(
+      [&](const EdgeTargetKey& key, const PropagationLedger::DampingRecord& record) {
+        if (damped.count(key) == 0u && !spent(key, record)) {
+          ++kept;
+        }
+      });
+  if (kept + damped.size() > ledger.damping_capacity()) {
+    return Status::error(ErrorCode::LimitExceeded, "damping ledger",
+                         static_cast<std::uint64_t>(ledger.damping_count()));
+  }
+  if (!plan_only) {
+    ledger.release_damping_if(spent);
+  }
+  return Status::success();
+}
+
+/// Records what every source applies, so that each of them can recover on its
+/// own. The strongest contribution of a resource comes first; a further one the
+/// bounded ledger has no room for is counted there as a rejection.
+void commit_applications(PropagationLedger& ledger, const PropagationPolicy& policy,
+                         const Topology& topo, const Accumulators& acc,
+                         const PropagationOutcome& outcome) {
+  for (const bool primaries : {true, false}) {
+    for (const NodeOutcome& n : outcome.nodes) {
+      const auto it = acc.by_node.find(topo.index_of(n.resource));
+      if (it == acc.by_node.end()) {
+        continue;
+      }
+      const std::vector<Contribution>& contributions = it->second.contributions;
+      const Contribution* primary = primary_contribution(policy, contributions);
+      for (const Contribution& c : contributions) {
+        const Magnitude own = applied_by_source(policy, c);
+        if ((&c == primary) == primaries && !own.is_zero()) {
+          (void)ledger.record_application(c.source, n.resource, own, outcome.now);
+        }
+      }
+    }
+  }
+}
+
+void commit_damping(PropagationLedger& ledger, const PropagationPolicy& policy,
+                    const Topology& topo, const PropagationOutcome& outcome, bool crowded) {
+  for (const PropagationExplanation& expl : outcome.explanations) {
+    for (const HopRecord& hop : expl.hops) {
+      if (crowded && cooldown_of(topo, policy, hop.to, hop.edge) == 0) {
+        continue;
+      }
+      // Of simultaneous crossings the strongest one counts, in whatever order
+      // the request lists them.
+      const Magnitude m = hop.potential_after.to_magnitude();
+      const PropagationLedger::DampingRecord last = ledger.damping(hop.to, hop.edge);
+      if (last.present && last.tick == outcome.now && last.magnitude > m) {
+        continue;
+      }
+      (void)ledger.record_damping(hop.to, hop.edge, m, outcome.now);
+    }
+  }
+}
+
+}  // namespace
 
 // ===========================================================================
 // Engine entry points
@@ -927,6 +1180,12 @@ PropagationOutcome PropagationEngine::propagate(const EngineContext& ctx,
       outcome.finalize();
       return outcome;
     }
+    // Every pin has to match: one that already failed is not replaced by a later
+    // pin on the same edge.
+    if (pin_present[idx] != 0u &&
+        pin_generation[idx] != topo.edges()[idx].dependency_generation) {
+      continue;
+    }
     pin_present[idx] = 1u;
     pin_generation[idx] = pin.generation;
   }
@@ -997,7 +1256,7 @@ PropagationOutcome PropagationEngine::propagate(const EngineContext& ctx,
       expl.signal = signal->id;
       expl.source = signal->source;
       expl.origin = signal->origin;
-      expl.source_severity = signal->observation.severity();
+      expl.source_severity = measured_severity(*signal, policy);
       expl.source_magnitude = signal->observation.magnitude();
       expl.lineage = signal->lineage;
       expl.topology_digest = request.topology_digest;
@@ -1016,6 +1275,15 @@ PropagationOutcome PropagationEngine::propagate(const EngineContext& ctx,
 
   Accumulators acc;
   bool truncated = false;
+  std::vector<const PressureSignal*> traversed;
+  traversed.reserve(live.size());
+
+  // The policy budget always covers the explanation: a traversal considers an
+  // edge at most once and leaves at most one record for it, also where the
+  // refusals of one resource have several reasons. Only a budget the caller
+  // tightened can bind.
+  const std::uint32_t policy_records =
+      std::max(policy.max_records, static_cast<std::uint32_t>(topo.edges().size()));
 
   for (const PressureSignal* signal : live) {
     PropagationExplanation expl;
@@ -1023,7 +1291,7 @@ PropagationOutcome PropagationEngine::propagate(const EngineContext& ctx,
     expl.signal = signal->id;
     expl.source = signal->source;
     expl.origin = signal->origin;
-    expl.source_severity = signal->observation.severity();
+    expl.source_severity = measured_severity(*signal, policy);
     expl.source_magnitude = signal->observation.magnitude();
     expl.lineage = signal->lineage;
     expl.topology_digest = request.topology_digest;
@@ -1035,13 +1303,12 @@ PropagationOutcome PropagationEngine::propagate(const EngineContext& ctx,
 
     const EngineCounters before = outcome.counters;
     const std::uint32_t record_budget =
-        request.record_budget_override == 0u
-            ? policy.max_records
-            : (request.record_budget_override < policy.max_records
-                   ? request.record_budget_override
-                   : policy.max_records);
+        request.record_budget_override != 0u && request.record_budget_override < policy.max_records
+            ? request.record_budget_override
+            : policy_records;
     Traversal traversal(ctx, policy, request.now, pin_present, pin_generation, record_budget);
-    const Status st = traversal.run(*signal, request.id, acc, outcome.counters, expl, truncated);
+    bool cut_short = false;
+    const Status st = traversal.run(*signal, request.id, acc, outcome.counters, expl, cut_short);
     if (!st.ok()) {
       RejectionRecord rec;
       rec.signal = signal->id;
@@ -1051,6 +1318,8 @@ PropagationOutcome PropagationEngine::propagate(const EngineContext& ctx,
       ++outcome.counters.signals_rejected;
       continue;
     }
+    traversed.push_back(signal);
+    truncated = truncated || cut_short;
     ++outcome.counters.signals_accepted;
     ++outcome.counters.propagations;
 
@@ -1069,7 +1338,7 @@ PropagationOutcome PropagationEngine::propagate(const EngineContext& ctx,
         outcome.counters.budget_exhaustions - before.budget_exhaustions;
     expl.counters.record_truncations =
         outcome.counters.record_truncations - before.record_truncations;
-    expl.truncated = truncated;
+    expl.truncated = cut_short;
     expl.finalize();
     outcome.explanations.push_back(std::move(expl));
   }
@@ -1091,9 +1360,11 @@ PropagationOutcome PropagationEngine::propagate(const EngineContext& ctx,
     node.best_propagation = a.best_propagation;
     node.parent = a.parent;
     node.parent_edge = a.parent_edge;
-    node.contributions = a.contributions;
-    node.contributions_truncated = a.contributions_truncated;
-    node.contribution_count = a.contribution_count;
+    const std::size_t listed = std::min(a.contributions.size(), kMaxContributionsPerNode);
+    node.contributions.assign(a.contributions.begin(),
+                              a.contributions.begin() + static_cast<std::ptrdiff_t>(listed));
+    node.contributions_truncated = listed < a.contributions.size();
+    node.contribution_count = a.contributions.size();
     node.blocked_reason = a.blocked_reason;
     node.governing_fence = a.governing_fence;
 
@@ -1110,48 +1381,35 @@ PropagationOutcome PropagationEngine::propagate(const EngineContext& ctx,
   std::sort(outcome.nodes.begin(), outcome.nodes.end(),
             [](const NodeOutcome& a, const NodeOutcome& b) { return a.resource < b.resource; });
 
-  for (const NodeOutcome& n : outcome.nodes) {
-    if (n.received && n.best_depth > outcome.peak_depth) {
-      outcome.peak_depth = n.best_depth;
-    }
-  }
+  outcome.peak_depth = outcome.counters.peak_depth;
 
   // A request in which every signal was refused reports the first refusal as
-  // its status; the per-signal records carry the rest.
-  if (outcome.counters.signals_accepted == 0 && !outcome.rejections.empty()) {
+  // its status; the per-signal records carry the rest. A replay is not refused.
+  if (outcome.counters.signals_accepted == 0 && outcome.counters.signals_idempotent == 0 &&
+      !outcome.rejections.empty()) {
     outcome.status = outcome.rejections.front().status;
     outcome.finalize();
     return outcome;
   }
 
   // --- commit ---------------------------------------------------------------
-  if (!request.dry_run && !truncated) {
-    for (const PressureSignal* signal : live) {
-      ledger.mark_lineage(signal->lineage);
+  if (!truncated) {
+    // Room is checked first and by the plan as well, so that a refused
+    // propagation changes nothing.
+    bool damping_crowded = false;
+    Status room = application_room(ledger, policy, topo, acc, request.dry_run);
+    if (room.ok()) {
+      room = damping_room(ledger, policy, topo, outcome, request.dry_run, damping_crowded);
     }
-    for (const NodeOutcome& n : outcome.nodes) {
-      if (!n.received || n.applied.is_zero()) {
-        continue;
+    if (!room.ok()) {
+      outcome.status = room;
+      outcome.complete = false;
+    } else if (!request.dry_run) {
+      for (const PressureSignal* signal : traversed) {
+        ledger.mark_lineage(signal->lineage);
       }
-      const Status st = ledger.record_application(n.best_source, n.resource, n.applied,
-                                                  request.now);
-      if (!st.ok()) {
-        outcome.status = st;
-        outcome.complete = false;
-        break;
-      }
-    }
-    for (const PropagationExplanation& expl : outcome.explanations) {
-      for (const HopRecord& hop : expl.hops) {
-        if (hop.verdict != HopVerdict::Propagated && hop.verdict != HopVerdict::Amplified) {
-          continue;
-        }
-        const Status st = ledger.record_damping(hop.to, hop.edge, hop.potential_after.to_magnitude(),
-                                                request.now);
-        if (!st.ok()) {
-          break;
-        }
-      }
+      commit_applications(ledger, policy, topo, acc, outcome);
+      commit_damping(ledger, policy, topo, outcome, damping_crowded);
     }
   }
 
@@ -1217,6 +1475,12 @@ PropagationOutcome PropagationEngine::recover(const EngineContext& ctx,
       outcome.finalize();
       return outcome;
     }
+    if (request.authority.policy_generation != policy.generation) {
+      outcome.status = Status::error(ErrorCode::StaleGeneration, "recovery authority policy",
+                                     request.authority.policy_generation.value());
+      outcome.finalize();
+      return outcome;
+    }
   }
   const std::uint32_t origin_index = topo.index_of(request.origin);
   if (topo.resource_at(origin_index) == nullptr) {
@@ -1242,9 +1506,19 @@ PropagationOutcome PropagationEngine::recover(const EngineContext& ctx,
     if (!rec.present) {
       continue;
     }
+    if (request.authority.level != AuthorityLevel::None &&
+        !request.authority.covers(key.resource)) {
+      ++outcome.counters.unauthorized_rejections;
+      continue;
+    }
+    // Ticks that do not make up a whole step yet count towards the next
+    // recovery; otherwise a source that recovers often would never decay.
     Tick steps = 0;
+    Tick decayed_until = rec.tick;
     if (request.now > rec.tick) {
-      steps = (request.now - rec.tick) / policy.recovery_decay.step_ticks;
+      const Tick elapsed = request.now - rec.tick;
+      steps = elapsed / policy.recovery_decay.step_ticks;
+      decayed_until = request.now - elapsed % policy.recovery_decay.step_ticks;
     }
     const std::uint32_t bounded_steps = static_cast<std::uint32_t>(
         std::min<Tick>(steps, static_cast<Tick>(policy.recovery_decay.max_steps)));
@@ -1271,8 +1545,12 @@ PropagationOutcome PropagationEngine::recover(const EngineContext& ctx,
                                   : Severity::Unknown;
     outcome.recovery_nodes.push_back(std::move(node));
 
-    if (!request.dry_run) {
-      const Status st = ledger.record_application(key.source, key.resource, decayed, request.now);
+    if (!request.dry_run && decayed.is_zero()) {
+      // Fully recovered pressure no longer takes up room in the bounded ledger.
+      ledger.release_application(key.source, key.resource);
+    } else if (!request.dry_run) {
+      const Status st =
+          ledger.record_application(key.source, key.resource, decayed, decayed_until);
       if (!st.ok()) {
         outcome.status = st;
         outcome.complete = false;

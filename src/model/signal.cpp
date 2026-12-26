@@ -122,6 +122,9 @@ Status PressureSignal::validate(const PropagationPolicy& policy, Tick now) const
   if (provenance.empty()) {
     return Status::error(ErrorCode::InvalidArgument, "signal provenance empty");
   }
+  if (provenance.count > Provenance::kMaxChain) {
+    return Status::error(ErrorCode::LimitExceeded, "signal provenance chain", provenance.count);
+  }
   if (!observation.can_authorize_propagation()) {
     return Status::error(ErrorCode::UnknownPressure, "signal observation unknown");
   }
@@ -138,11 +141,19 @@ Status PressureSignal::validate(const PropagationPolicy& policy, Tick now) const
     return Status::error(ErrorCode::Unauthorized, "authority permits no propagation",
                          static_cast<std::uint64_t>(authority.level));
   }
+  if (authority.expired_at(now)) {
+    return Status::error(ErrorCode::Expired, "signal authority expired", authority.expires_at);
+  }
   if (weight_q16 > 65536u) {
     return Status::error(ErrorCode::OutOfRange, "signal weight", weight_q16);
   }
   if (lineage.is_zero()) {
     return Status::error(ErrorCode::InvalidArgument, "signal lineage unbound");
+  }
+  // Lineage is content addressed: a digest that belongs to other content would
+  // either pass a replay off as new evidence or new evidence off as a replay.
+  if (lineage != compute_lineage()) {
+    return Status::error(ErrorCode::IntegrityMismatch, "signal lineage");
   }
   if (is_expired(now, policy)) {
     return Status::error(ErrorCode::Expired, "signal expired", deadline(policy));

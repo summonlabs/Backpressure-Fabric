@@ -6,6 +6,10 @@
 #include "backpressure/runtime/fabric.hpp"
 
 #include <algorithm>
+#include <unordered_set>
+#include <utility>
+
+#include "backpressure/core/byteio.hpp"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -131,47 +135,41 @@ Status WorkerPool::drain() {
   return Status::success();
 }
 
-Status WorkerPool::shutdown() {
-  if (!started_.load()) {
-    return Status::success();
-  }
-  {
-    std::unique_lock lock(mutex_);
-    stopping_ = true;
-  }
-  work_available_.notify_all();
-  // Join without holding the pool mutex: workers need it to finish.
-  for (std::thread& thread : threads_) {
-    if (thread.joinable()) {
-      thread.join();
-    }
-  }
-  threads_.clear();
-  started_.store(false);
-  return Status::success();
-}
+Status WorkerPool::shutdown() { return stop(false); }
 
-Status WorkerPool::abort() {
-  if (!started_.load()) {
-    return Status::success();
-  }
+Status WorkerPool::abort() { return stop(true); }
+
+Status WorkerPool::stop(bool discard) {
+  std::vector<std::thread> joining;
   {
     std::unique_lock lock(mutex_);
+    if (!started_.load()) {
+      return Status::success();
+    }
     stopping_ = true;
-    discard_ = true;
-    if (!queue_.empty()) {
+    if (discard) {
+      discard_ = true;
       discarded_.fetch_add(queue_.size());
       queue_.clear();
     }
-  }
-  work_available_.notify_all();
-  for (std::thread& thread : threads_) {
-    if (thread.joinable()) {
-      thread.join();
+    joining.swap(threads_);
+    if (joining.empty()) {
+      // Another caller already joins the workers. They are stopped only when it
+      // is done, so this call must not report that earlier.
+      idle_.wait(lock, [this]() { return !started_.load(); });
+      return Status::success();
     }
   }
-  threads_.clear();
-  started_.store(false);
+  work_available_.notify_all();
+  // Join without holding the pool mutex: workers need it to finish.
+  for (std::thread& thread : joining) {
+    thread.join();
+  }
+  {
+    std::unique_lock lock(mutex_);
+    started_.store(false);
+  }
+  idle_.notify_all();
   return Status::success();
 }
 
@@ -211,7 +209,10 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricConfig& config) {
     DurableConfig durable_config;
     durable_config.directory = config.state_directory;
     durable_config.journal_limits = config.journal_limits;
-    durable_config.max_lineages = config.ledger_lineage_capacity;
+    // At least one, as in the ledger, and never so many that the saved lineages
+    // alone fill the journal.
+    durable_config.max_lineages = std::clamp<std::size_t>(
+        config.ledger_lineage_capacity, 1u, config.journal_limits.max_records / 2u + 1u);
     durable_config.max_footprint_entries =
         config.max_revalidation_entries < config.ledger_application_capacity
             ? config.max_revalidation_entries
@@ -223,6 +224,17 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricConfig& config) {
                                            opened.status().detail());
     }
     fabric->store_ = std::make_unique<DurableStore>(std::move(opened).value());
+    // An attempt that an earlier process left open keeps its identity, so new
+    // attempts are numbered after every one the journal knows.
+    for (const JournalRecord& record : fabric->store_->journal().records()) {
+      if (record.type == RecordType::AttemptBegin) {
+        const Result<std::uint64_t> id = ByteReader(record.payload).u64();
+        if (id.ok() && id.value() >= fabric->attempts_.load()) {
+          fabric->attempts_.store(id.value() + 1u);
+        }
+      }
+    }
+    (void)fabric->journal_compaction_locked(kNoTick);
     fabric->previous_epoch_ = fabric->store_->state().epoch;
     BPFAB_TRY(fabric->store_->establish_epoch(kNoTick));
     fabric->epoch_ = fabric->store_->state().epoch;
@@ -232,7 +244,13 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricConfig& config) {
     if (recovered.has_policy) {
       fabric->policy_ = std::make_shared<const PropagationPolicy>(recovered.policy);
     }
-    for (const Fence& fence : recovered.fences) {
+    const std::vector<Fence> recovered_fences = recovered.fences;
+    for (const Fence& fence : recovered_fences) {
+      if (!fence.durable) {
+        // A volatile fence belongs to the epoch that declared it.
+        BPFAB_TRY(fabric->store_->remove_fence(fence.id, kNoTick));
+        continue;
+      }
       Fence rebound = fence;
       // Explicit recovery step: a durable fence is re-bound to the new epoch,
       // never silently dropped and never silently trusted at its old epoch.
@@ -267,6 +285,7 @@ Status Fabric::install_topology(std::vector<Resource> resources, std::vector<Dep
   }
   auto topology = std::make_shared<const Topology>(std::move(built).value());
   if (store_ != nullptr) {
+    (void)journal_compaction_locked(now);
     BPFAB_TRY(store_->bind_topology(topology->digest(), topology->generation(), now));
   }
   topology_ = std::move(topology);
@@ -290,6 +309,7 @@ Status Fabric::install_policy(PropagationPolicy policy, Tick now) {
                          policy.generation.value());
   }
   if (store_ != nullptr) {
+    (void)journal_compaction_locked(now);
     BPFAB_TRY(store_->persist_policy(policy, now));
   }
   policy_ = std::make_shared<const PropagationPolicy>(policy);
@@ -305,10 +325,18 @@ Status Fabric::register_publisher(SourceId source, const Incarnation& incarnatio
   if (!source.valid() || !incarnation.valid()) {
     return Status::error(ErrorCode::InvalidArgument, "publisher identity");
   }
+  const auto ended = ended_incarnations_.find(source);
+  if (ended != ended_incarnations_.end()) {
+    for (const Incarnation& old : ended->second) {
+      if (same_boot(old, incarnation) && incarnation.seq <= old.seq) {
+        return Status::error(ErrorCode::StaleIncarnation, "publisher incarnation",
+                             incarnation.seq);
+      }
+    }
+  }
   const auto it = publishers_.find(source);
   if (it != publishers_.end()) {
     if (it->second.incarnation == incarnation) {
-      it->second.state = PublisherState::Live;
       it->second.last_heartbeat = now;
       return Status::success();
     }
@@ -317,8 +345,22 @@ Status Fabric::register_publisher(SourceId source, const Incarnation& incarnatio
       return Status::error(ErrorCode::StaleIncarnation, "publisher incarnation",
                            incarnation.seq);
     }
+    end_incarnation_locked(source, it->second.incarnation);
   } else if (publishers_.size() >= config_.max_publishers) {
-    return Status::error(ErrorCode::LimitExceeded, "publisher registry", publishers_.size());
+    // A retired publisher never publishes again, so it makes room for a live one.
+    auto oldest = publishers_.end();
+    for (auto candidate = publishers_.begin(); candidate != publishers_.end(); ++candidate) {
+      if (candidate->second.state == PublisherState::Retired &&
+          (oldest == publishers_.end() ||
+           std::pair(candidate->second.last_heartbeat, candidate->first) <
+               std::pair(oldest->second.last_heartbeat, oldest->first))) {
+        oldest = candidate;
+      }
+    }
+    if (oldest == publishers_.end()) {
+      return Status::error(ErrorCode::LimitExceeded, "publisher registry", publishers_.size());
+    }
+    publishers_.erase(oldest);
   }
   PublisherRecord record;
   record.source = source;
@@ -365,7 +407,21 @@ Status Fabric::retire_publisher(SourceId source, const Incarnation& incarnation,
   }
   it->second.state = PublisherState::Retired;
   it->second.last_heartbeat = now;
+  end_incarnation_locked(source, incarnation);
   return Status::success();
+}
+
+void Fabric::end_incarnation_locked(SourceId source, const Incarnation& incarnation) {
+  std::vector<Incarnation>& ended = ended_incarnations_[source];
+  for (Incarnation& old : ended) {
+    if (same_boot(old, incarnation)) {
+      if (old.seq < incarnation.seq) {
+        old = incarnation;
+      }
+      return;
+    }
+  }
+  ended.push_back(incarnation);
 }
 
 Status Fabric::put_fence(Fence fence, Tick now) {
@@ -379,7 +435,19 @@ Status Fabric::put_fence(Fence fence, Tick now) {
   if (fence.epoch != epoch_) {
     return Status::error(ErrorCode::StaleEpoch, "fence epoch", fence.epoch.value());
   }
+  // An expired fence refuses nothing any more and must not take up the room.
+  const std::vector<Fence> held(fences_.fences().begin(), fences_.fences().end());
+  for (const Fence& old : held) {
+    if (old.expired_at(now)) {
+      if (store_ != nullptr) {
+        (void)journal_compaction_locked(now);
+        BPFAB_TRY(store_->remove_fence(old.id, now));
+      }
+      BPFAB_TRY(fences_.remove(old.id));
+    }
+  }
   if (store_ != nullptr) {
+    (void)journal_compaction_locked(now);
     BPFAB_TRY(store_->put_fence(fence, now));
   }
   return fences_.add(fence);
@@ -388,6 +456,7 @@ Status Fabric::put_fence(Fence fence, Tick now) {
 Status Fabric::clear_fence(FenceId id, Tick now) {
   std::unique_lock lock(mutex_);
   if (store_ != nullptr) {
+    (void)journal_compaction_locked(now);
     BPFAB_TRY(store_->remove_fence(id, now));
   }
   return fences_.remove(id);
@@ -405,6 +474,7 @@ Status Fabric::mark_revalidation_required(ResourceId resource, Tick now) {
     return Status::error(ErrorCode::ShuttingDown, "mark revalidation");
   }
   if (store_ != nullptr) {
+    (void)journal_compaction_locked(now);
     BPFAB_TRY(store_->request_revalidation(resource, now));
   }
   if (std::find(revalidation_.begin(), revalidation_.end(), resource) == revalidation_.end()) {
@@ -419,6 +489,7 @@ Status Fabric::mark_revalidation_required(ResourceId resource, Tick now) {
 Status Fabric::clear_revalidation(ResourceId resource, Tick now) {
   std::unique_lock lock(mutex_);
   if (store_ != nullptr) {
+    (void)journal_compaction_locked(now);
     BPFAB_TRY(store_->clear_revalidation(resource, now));
   }
   const auto it = std::find(revalidation_.begin(), revalidation_.end(), resource);
@@ -434,7 +505,6 @@ std::vector<ResourceId> Fabric::revalidation_required() const {
 }
 
 Result<PropagationOutcome> Fabric::publish_locked(const PressureSignal& signal, Tick now,
-                                                  bool durable_intent,
                                                   const std::atomic<bool>* cancel_flag) {
   if (shutting_down_.load()) {
     return fail<PropagationOutcome>(ErrorCode::ShuttingDown, "publish");
@@ -444,6 +514,7 @@ Result<PropagationOutcome> Fabric::publish_locked(const PressureSignal& signal, 
   }
   const auto it = publishers_.find(signal.source);
   if (it == publishers_.end()) {
+    ++signals_rejected_;
     return fail<PropagationOutcome>(ErrorCode::NotFound, "publisher", signal.source.value());
   }
   if (it->second.incarnation != signal.publisher) {
@@ -506,63 +577,90 @@ Result<PropagationOutcome> Fabric::publish_locked(const PressureSignal& signal, 
     return Result<PropagationOutcome>(std::move(cancelled));
   }
 
-  // Phase 2: durable intent. Records the lineage before any authoritative
-  // in-memory effect, so a crash leaves an accepted-but-ambiguous attempt
-  // rather than an unrecorded effect.
-  AttemptId attempt{};
-  if (store_ != nullptr && durable_intent && planned.counters.signals_accepted > 0) {
-    attempt = AttemptId(attempts_.fetch_add(1));
-    Status st = store_->begin_attempt(attempt, now);
+  Result<PropagationOutcome> committed = commit_locked(ctx, request, planned);
+  if (!committed.ok() || !committed.value().status.ok()) {
+    ++it->second.rejected;
+    ++signals_rejected_;
+  }
+  return committed;
+}
+
+Result<PropagationOutcome> Fabric::commit_locked(const EngineContext& ctx,
+                                                 PropagationRequest& request,
+                                                 const PropagationOutcome& planned) {
+  const auto refuse = [&planned](Status status) {
+    PropagationOutcome refused = planned;
+    refused.status = status;
+    refused.complete = false;
+    refused.finalize();
+    return Result<PropagationOutcome>(std::move(refused));
+  };
+  if (!planned.complete) {
+    // The traversal stopped at pressure it could not explain; none is applied.
+    return refuse(Status::error(ErrorCode::LimitExceeded, "explanation record budget"));
+  }
+  // A lineage the ledger already holds is a replay: it changes and counts nothing.
+  std::vector<const PropagationExplanation*> fresh;
+  for (const PropagationExplanation& explanation : planned.explanations) {
+    if (!ledger_.has_lineage(explanation.lineage)) {
+      fresh.push_back(&explanation);
+    }
+  }
+
+  // Phase 2: durable intent, verification and durable commit. The ledger is
+  // changed only after the commit is saved, so a failed save leaves no pressure
+  // behind that the caller was told is not there.
+  if (store_ != nullptr && !fresh.empty()) {
+    (void)journal_compaction_locked(request.now);
+    const AttemptId attempt(attempts_.fetch_add(1));
+    Status st = store_->begin_attempt(attempt, request.now);
     if (!st.ok()) {
-      ++signals_rejected_;
       return fail<PropagationOutcome>(st.code(), st.context(), st.detail());
     }
-    st = store_->record_lineage(signal.lineage, now);
+    for (const PropagationExplanation* explanation : fresh) {
+      st = store_->record_lineage(explanation->lineage, request.now);
+      if (!st.ok()) {
+        break;
+      }
+    }
+    // Plan and commit must agree exactly.
+    if (st.ok() &&
+        PropagationEngine::propagate(ctx, request).fingerprint != planned.fingerprint) {
+      st = Status::error(ErrorCode::Internal, "plan/commit fingerprint mismatch");
+    }
+    if (st.ok()) {
+      st = store_->commit_attempt(attempt, request.now);
+    }
     if (!st.ok()) {
-      (void)store_->abort_attempt(attempt, now);
-      ++signals_rejected_;
+      // When the abort cannot be saved either, the attempt stays open and
+      // status() reports it as ambiguous.
+      (void)store_->abort_attempt(attempt, request.now);
       return fail<PropagationOutcome>(st.code(), st.context(), st.detail());
     }
   }
 
-  // Phase 3: commit into the ledger.
+  // Phase 3: apply to the ledger.
   request.dry_run = false;
   PropagationOutcome outcome = PropagationEngine::propagate(ctx, request);
   if (!outcome.status.ok()) {
-    if (attempt.valid() && store_ != nullptr) {
-      (void)store_->abort_attempt(attempt, now);
-    }
-    ++it->second.rejected;
-    ++signals_rejected_;
     return Result<PropagationOutcome>(std::move(outcome));
   }
-
-  // Phase 4: verify. Plan and commit must agree exactly.
   if (outcome.fingerprint != planned.fingerprint) {
-    if (attempt.valid() && store_ != nullptr) {
-      (void)store_->abort_attempt(attempt, now);
-    }
-    ++signals_rejected_;
     return fail<PropagationOutcome>(ErrorCode::Internal, "plan/commit fingerprint mismatch");
   }
-
-  if (attempt.valid() && store_ != nullptr) {
-    const Status st = store_->commit_attempt(attempt, now);
-    if (!st.ok()) {
-      ++signals_rejected_;
-      return fail<PropagationOutcome>(st.code(), st.context(), st.detail());
+  signals_accepted_ += outcome.counters.signals_accepted;
+  for (const PropagationExplanation* explanation : fresh) {
+    const auto publisher = publishers_.find(explanation->source);
+    if (publisher != publishers_.end()) {
+      ++publisher->second.accepted;
     }
   }
-
-  ++signals_accepted_;
-  ++it->second.accepted;
-  (void)journal_compaction_locked(now);
   return Result<PropagationOutcome>(std::move(outcome));
 }
 
 Result<PropagationOutcome> Fabric::publish(const PressureSignal& signal, Tick now) {
   std::unique_lock lock(mutex_);
-  return publish_locked(signal, now, true, nullptr);
+  return publish_locked(signal, now, nullptr);
 }
 
 Result<PropagationOutcome> Fabric::publish_batch(std::vector<PressureSignal> signals, Tick now) {
@@ -576,16 +674,20 @@ Result<PropagationOutcome> Fabric::publish_batch(std::vector<PressureSignal> sig
   if (signals.empty()) {
     return fail<PropagationOutcome>(ErrorCode::InvalidArgument, "empty signal batch");
   }
+  const std::uint64_t batch_size = signals.size();
   for (const PressureSignal& signal : signals) {
     const auto it = publishers_.find(signal.source);
     if (it == publishers_.end()) {
+      signals_rejected_ += batch_size;
       return fail<PropagationOutcome>(ErrorCode::NotFound, "publisher", signal.source.value());
     }
     if (it->second.incarnation != signal.publisher) {
+      signals_rejected_ += batch_size;
       return fail<PropagationOutcome>(ErrorCode::StaleIncarnation, "publisher incarnation",
                                       signal.publisher.seq);
     }
     if (it->second.state != PublisherState::Live) {
+      signals_rejected_ += batch_size;
       return fail<PropagationOutcome>(ErrorCode::NotReady, "publisher not live");
     }
   }
@@ -610,51 +712,23 @@ Result<PropagationOutcome> Fabric::publish_batch(std::vector<PressureSignal> sig
   request.dry_run = true;
   PropagationOutcome planned = PropagationEngine::propagate(ctx, request);
   if (!planned.status.ok()) {
-    ++signals_rejected_;
+    signals_rejected_ += batch_size;
     return Result<PropagationOutcome>(std::move(planned));
   }
 
-  AttemptId attempt{};
-  if (store_ != nullptr && planned.counters.signals_accepted > 0) {
-    attempt = AttemptId(attempts_.fetch_add(1));
-    Status st = store_->begin_attempt(attempt, now);
-    if (!st.ok()) {
-      return fail<PropagationOutcome>(st.code(), st.context(), st.detail());
-    }
-    for (const PressureSignal& signal : request.signals) {
-      st = store_->record_lineage(signal.lineage, now);
-      if (!st.ok()) {
-        (void)store_->abort_attempt(attempt, now);
-        return fail<PropagationOutcome>(st.code(), st.context(), st.detail());
-      }
+  Result<PropagationOutcome> committed = commit_locked(ctx, request, planned);
+  if (!committed.ok() || !committed.value().status.ok()) {
+    signals_rejected_ += batch_size;
+    return committed;
+  }
+  for (const RejectionRecord& rejection : committed.value().rejections) {
+    const auto it = publishers_.find(rejection.source);
+    if (it != publishers_.end()) {
+      ++it->second.rejected;
     }
   }
-
-  request.dry_run = false;
-  PropagationOutcome outcome = PropagationEngine::propagate(ctx, request);
-  if (!outcome.status.ok()) {
-    if (attempt.valid() && store_ != nullptr) {
-      (void)store_->abort_attempt(attempt, now);
-    }
-    ++signals_rejected_;
-    return Result<PropagationOutcome>(std::move(outcome));
-  }
-  if (outcome.fingerprint != planned.fingerprint) {
-    if (attempt.valid() && store_ != nullptr) {
-      (void)store_->abort_attempt(attempt, now);
-    }
-    return fail<PropagationOutcome>(ErrorCode::Internal, "plan/commit fingerprint mismatch");
-  }
-  if (attempt.valid() && store_ != nullptr) {
-    const Status st = store_->commit_attempt(attempt, now);
-    if (!st.ok()) {
-      return fail<PropagationOutcome>(st.code(), st.context(), st.detail());
-    }
-  }
-  signals_accepted_ += outcome.counters.signals_accepted;
-  signals_rejected_ += outcome.counters.signals_rejected;
-  (void)journal_compaction_locked(now);
-  return Result<PropagationOutcome>(std::move(outcome));
+  signals_rejected_ += committed.value().counters.signals_rejected;
+  return committed;
 }
 
 Result<PropagationOutcome> Fabric::recover(SourceId source, ResourceId origin,
@@ -697,11 +771,29 @@ Result<PropagationOutcome> Fabric::recover(SourceId source, ResourceId origin,
 
 Status Fabric::journal_compaction_locked(Tick now) {
   (void)now;
-  if (store_ == nullptr) {
+  if (store_ == nullptr || config_.journal_compaction_threshold == 0) {
     return Status::success();
   }
-  (void)store_->compact_if_needed(config_.journal_compaction_threshold);
-  return Status::success();
+  // Called before a change is saved. A journal that reaches one of its bounds
+  // refuses every later change, the epoch of the next open included, so it is
+  // rewritten while there is still room.
+  const Journal& journal = store_->journal();
+  const JournalLimits& limits = config_.journal_limits;
+  const std::size_t records = journal.records().size();
+  if (records <= compacted_records_) {
+    return Status::success();
+  }
+  const bool nearly_full = records > limits.max_records / 4u * 3u ||
+                           journal.stats().bytes > limits.max_file_bytes / 4u * 3u ||
+                           journal.retained_bytes() > limits.max_retained_bytes / 4u * 3u;
+  if (!nearly_full && records - compacted_records_ < config_.journal_compaction_threshold) {
+    return Status::success();
+  }
+  const Status compacted = store_->compact();
+  if (compacted.ok()) {
+    compacted_records_ = journal.records().size();
+  }
+  return compacted;
 }
 
 FabricStatus Fabric::status() const {
@@ -732,7 +824,9 @@ FabricStatus Fabric::status() const {
   out.lineage_evictions = ledger_.lineage_evictions();
   if (store_ != nullptr) {
     out.recovered_lineages = store_->state().lineages.size();
-    out.ambiguous_attempts = store_->state().attempts_ambiguous;
+    // Between two calls no attempt is in progress: one that is open here has
+    // an outcome that could not be saved.
+    out.ambiguous_attempts = store_->state().attempts_open;
     out.corrupt_records = store_->state().corrupt_records;
   }
   out.signals_accepted = signals_accepted_;
@@ -860,7 +954,7 @@ Result<TicketId> Fabric::publish_async(PressureSignal signal, Tick now) {
         fail<PropagationOutcome>(ErrorCode::Internal, "publish not attempted");
     {
       std::unique_lock lock(mutex_);
-      result = publish_locked(signal, now, true, flag.get());
+      result = publish_locked(signal, now, flag.get());
     }
     if (result.ok()) {
       ticket.outcome = std::move(result).value();
@@ -874,10 +968,13 @@ Result<TicketId> Fabric::publish_async(PressureSignal signal, Tick now) {
         ticket.committed = true;
       } else {
         ticket.state = TicketState::Failed;
-        ticket.committed = ticket.outcome.counters.signals_accepted > 0;
       }
     } else {
       ticket.status = result.status();
+      if (ticket.status.code() == ErrorCode::ShuttingDown) {
+        // Shutdown cancels every ticket that has not reached its boundary.
+        ticket.status = Status::error(ErrorCode::Cancelled, "fabric shutdown");
+      }
       ticket.state = ticket.status.code() == ErrorCode::Cancelled ? TicketState::Cancelled
                                                                   : TicketState::Failed;
       ticket.cancelled = ticket.status.code() == ErrorCode::Cancelled;
@@ -972,9 +1069,23 @@ Status Fabric::flush_locked(Tick now) {
       footprint.emplace_back(key.source, key.resource);
     }
   });
+  (void)journal_compaction_locked(now);
+  // The footprint replaces the one of an earlier flush: a resource without
+  // pressure needs no revalidation, unless that was asked for explicitly.
+  std::unordered_set<ResourceId> wanted(revalidation_.begin(), revalidation_.end());
+  for (const auto& entry : footprint) {
+    wanted.insert(entry.second);
+  }
+  const std::vector<ResourceId> saved = store_->state().revalidation_required;
+  for (const ResourceId resource : saved) {
+    if (wanted.find(resource) == wanted.end()) {
+      BPFAB_TRY(store_->clear_revalidation(resource, now));
+    }
+  }
   if (footprint.empty()) {
     return store_->sync();
   }
+  const std::uint64_t overflow_before = store_->state().footprint_overflow;
   const std::size_t per_record =
       (config_.journal_limits.max_record_bytes > 16u)
           ? (config_.journal_limits.max_record_bytes - 16u) / 16u
@@ -989,22 +1100,29 @@ Status Fabric::flush_locked(Tick now) {
       return st;
     }
   }
+  if (store_->state().footprint_overflow != overflow_before) {
+    return Status::error(ErrorCode::LimitExceeded, "pressure footprint",
+                         store_->state().revalidation_required.size());
+  }
   return store_->sync();
 }
 
 Status Fabric::flush(Tick now) {
   std::unique_lock lock(mutex_);
+  if (shutdown_complete_) {
+    // The footprint is saved and the ledger is empty since then.
+    return Status::success();
+  }
   return flush_locked(now);
 }
 
 Status Fabric::shutdown(Tick now) {
-  Status first_error = Status::success();
-  if (shutting_down_.exchange(true)) {
-    return Status::success();
-  }
+  // A repeated or concurrent call goes through the same steps: it returns when
+  // the shutdown is complete, and saves a footprint that could not be saved.
+  shutting_down_.store(true);
 
   // 1. Cancel every ticket that has not crossed its completion boundary.
-  {
+  const auto cancel_tickets = [this]() {
     std::unique_lock lock(ticket_mutex_);
     for (auto& pair : tickets_) {
       if (pair.second.cancel_flag != nullptr) {
@@ -1017,32 +1135,30 @@ Status Fabric::shutdown(Tick now) {
         pair.second.status = Status::error(ErrorCode::Cancelled, "fabric shutdown");
       }
     }
-  }
+  };
+  cancel_tickets();
 
   // 2. Stop workers. Joining happens without holding any state lock.
-  if (pool_.started()) {
-    const Status st = pool_.abort();
-    if (!st.ok() && first_error.ok()) {
-      first_error = st;
-    }
-  }
+  BPFAB_TRY(pool_.abort());
+  // A publish_async() that started before this call may have queued a ticket
+  // since step 1; its work was discarded with the queue.
+  cancel_tickets();
 
   // 3. Persist the pressure footprint and retire every publisher.
-  {
-    std::unique_lock lock(mutex_);
-    const Status st = flush_locked(now);
-    if (!st.ok() && first_error.ok()) {
-      first_error = st;
-    }
-    for (auto& pair : publishers_) {
-      pair.second.state = PublisherState::Retired;
-    }
-    // Dynamic pressure is not durable: the in-memory ledger is returned to a
-    // valid empty baseline, and the footprint above records what must be
-    // re-observed rather than assumed.
-    ledger_.clear();
+  std::unique_lock lock(mutex_);
+  if (shutdown_complete_) {
+    return Status::success();
   }
-  return first_error;
+  for (auto& pair : publishers_) {
+    pair.second.state = PublisherState::Retired;
+  }
+  BPFAB_TRY(flush_locked(now));
+  // Dynamic pressure is not durable: the in-memory ledger is returned to a
+  // valid empty baseline, and the footprint above records what must be
+  // re-observed rather than assumed.
+  ledger_.clear();
+  shutdown_complete_ = true;
+  return Status::success();
 }
 
 }  // namespace backpressure

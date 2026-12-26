@@ -70,8 +70,11 @@ Result<Topology> Topology::build(std::vector<Resource> resources,
   }
   std::sort(edges.begin(), edges.end(),
             [](const DependencyEdge& a, const DependencyEdge& b) { return edge_precedes(a, b); });
-  for (std::size_t i = 1; i < edges.size(); ++i) {
-    if (edges[i - 1].id == edges[i].id) {
+  // Edges are ordered by (priority, target, identity), so two declarations of
+  // one identity need not be neighbours; the index sees every one of them.
+  t.edge_index_.reserve(edges.size() * 2u + 1u);
+  for (std::size_t i = 0; i < edges.size(); ++i) {
+    if (!t.edge_index_.emplace(edges[i].id, static_cast<std::uint32_t>(i)).second) {
       return fail<Topology>(ErrorCode::Duplicate, "duplicate edge", edges[i].id.value());
     }
   }
@@ -87,11 +90,6 @@ Result<Topology> Topology::build(std::vector<Resource> resources,
 
   const std::size_t n = t.resources_.size();
   const std::size_t m = t.edges_.size();
-
-  t.edge_index_.reserve(m * 2u + 1u);
-  for (std::size_t i = 0; i < m; ++i) {
-    t.edge_index_.emplace(t.edges_[i].id, static_cast<std::uint32_t>(i));
-  }
 
   std::vector<std::uint32_t> out_degree(n, 0u);
   std::vector<std::uint32_t> in_degree(n, 0u);

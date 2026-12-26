@@ -176,10 +176,11 @@ attempt outcomes.
 * **Crash safety.** Single writer enforced by an operating-system exclusive lock on
   `fabric.lock`. Atomic replacement via temporary file, durability barrier and rename.
   Stale temporary files are removed on open.
-* **Mutation protocol.** validate, bind authority, plan, journal intent, apply, verify,
-  commit, retire. `Fabric::publish` runs the propagation once as a side-effect-free plan,
-  journals the lineage, runs it again to commit, and requires the two outcome fingerprints to
-  be identical before the attempt is committed.
+* **Mutation protocol.** validate, bind authority, plan, journal intent, verify, commit,
+  apply, retire. `Fabric::publish` runs the propagation once as a side-effect-free plan,
+  journals the lineage, runs it again, and requires the two outcome fingerprints to be
+  identical before the attempt is committed. The ledger changes only after the commit is
+  saved, so a publish whose commit could not be saved leaves no pressure behind.
 * **Recovery distinguishes** durable configuration and history, committed authoritative state,
   unfinished attempts, ambiguous outcomes, stale live authority, and evidence that requires
   revalidation.
@@ -246,11 +247,13 @@ attenuation-decay  2048   2047      8      3   1      0      8        8       96
 
 ## Tests
 
-`bpfab_tests` contains 117 cases across unit, integration, property, seeded randomised,
+`bpfab_tests` contains 119 cases across unit, integration, property, seeded randomised,
 adversarial, concurrency, failure-injection, persistence/restart and real multiprocess
 suites. No test declares a timeout: every test is run plainly and allowed to complete
 naturally, because a test that does not terminate is a defect to diagnose rather than
 something to hide behind a watchdog.
+
+The `bpfab_contract_*` programs hold one case for each documented promise that was once broken.
 
 ```
 bpfab_tests              # everything
@@ -282,9 +285,8 @@ bpfab_tests --filter=multiprocess
 * No multi-host validation. The multiprocess suite runs on one machine over loopback TCP.
 * No congestion detection, rate enforcement, pacing, admission, scheduling or recovery
   sequencing — those are outside the boundary.
-* GCC and Clang builds were not executed in the environment where this release was prepared;
-  the warning profile for those compilers is configured but unverified here. MSVC was
-  verified.
+* GCC and Clang were verified on Windows (MinGW-w64) next to MSVC. The POSIX branches compile
+  for Linux and were not run here.
 * No formal proof assistant verification; the invariants are enforced by construction and
   checked by tests.
 

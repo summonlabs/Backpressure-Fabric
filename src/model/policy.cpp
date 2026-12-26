@@ -7,18 +7,29 @@
 
 namespace backpressure {
 
+namespace {
+
+/// A magnitude is Q0.16, so the band edge is converted the same way the
+/// magnitude was. Converting the magnitude back instead loses the last digit
+/// and puts a measurement of exactly 40.000 percent below the 40.000 band.
+[[nodiscard]] bool reaches(Magnitude m, std::uint32_t threshold_milli) noexcept {
+  const std::uint64_t scaled = static_cast<std::uint64_t>(threshold_milli) * Q16::kOne;
+  return static_cast<std::uint64_t>(m.raw()) >= (scaled + 50000u) / 100000u;
+}
+
+}  // namespace
+
 Severity severity_from_magnitude(Magnitude m, const SeverityThresholds& t) noexcept {
-  const std::uint32_t milli = m.as_percent_milli();
-  if (milli >= t.exhausted_milli) {
+  if (reaches(m, t.exhausted_milli)) {
     return Severity::Exhausted;
   }
-  if (milli >= t.critical_milli) {
+  if (reaches(m, t.critical_milli)) {
     return Severity::Critical;
   }
-  if (milli >= t.high_milli) {
+  if (reaches(m, t.high_milli)) {
     return Severity::High;
   }
-  if (milli >= t.elevated_milli) {
+  if (reaches(m, t.elevated_milli)) {
     return Severity::Elevated;
   }
   return Severity::Nominal;

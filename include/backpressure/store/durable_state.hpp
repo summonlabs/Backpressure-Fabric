@@ -105,6 +105,11 @@ class DurableStore {
 
   [[nodiscard]] static Result<DurableStore> open(const DurableConfig& config);
 
+  /// Read-only view of a state directory: creates, repairs, cuts, locks and
+  /// deletes nothing, also while its owner is running. NotFound when the
+  /// directory or its journal does not exist. Such a store accepts no change.
+  [[nodiscard]] static Result<DurableStore> inspect(const DurableConfig& config);
+
   [[nodiscard]] const RecoveredState& state() const noexcept { return state_; }
   [[nodiscard]] const Journal& journal() const noexcept { return journal_; }
   [[nodiscard]] const std::string& directory() const noexcept { return config_.directory; }

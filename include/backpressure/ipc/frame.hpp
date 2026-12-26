@@ -102,6 +102,8 @@ class Connection {
   /// Send already-framed bytes verbatim. Exists so adversarial transport tests
   /// can put malformed bytes on a real wire instead of trusting the encoder.
   [[nodiscard]] Status send_raw(std::span<const std::byte> bytes);
+  /// Receive one frame. After a failure the boundary of the next frame is
+  /// unknown: every further receive is refused with NotReady, sending still works.
   [[nodiscard]] Result<Frame> receive(std::size_t max_payload = kMaxFramePayload);
   /// Wait until at least one byte is available. Returns false on timeout.
   [[nodiscard]] Result<bool> wait_readable(std::uint32_t milliseconds);
@@ -111,7 +113,10 @@ class Connection {
   [[nodiscard]] Result<std::string> peer_address() const;
 
  private:
+  [[nodiscard]] Result<Frame> receive_frame(std::size_t max_payload);
+
   std::uintptr_t socket_ = kInvalidSocketHandle;
+  bool framing_lost_ = false;
 };
 
 /// Loopback listener restricted to 127.0.0.1.

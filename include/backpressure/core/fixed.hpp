@@ -49,9 +49,26 @@ class Q16 {
     if (num > den) {
       return fail<Q16>(ErrorCode::OutOfRange, "q16 ratio numerator", num);
     }
-    const std::uint64_t scaled = num * static_cast<std::uint64_t>(kScale);
-    const std::uint64_t rounded = (scaled + den / 2u) / den;
-    return Result<Q16>(Q16(static_cast<std::uint32_t>(rounded > kOne ? kOne : rounded)));
+    if (num == den) {
+      return Result<Q16>(one());
+    }
+    // Sixteen steps of binary long division. num * 2^16 does not fit into 64
+    // bits for large counters; the remainder always stays below den.
+    std::uint32_t quotient = 0u;
+    std::uint64_t remainder = num;
+    for (int bit = 0; bit < 16; ++bit) {
+      quotient <<= 1u;
+      if (remainder >= den - remainder) {
+        quotient |= 1u;
+        remainder -= den - remainder;
+      } else {
+        remainder += remainder;
+      }
+    }
+    if (remainder >= den - remainder) {
+      ++quotient;
+    }
+    return Result<Q16>(Q16(quotient));
   }
 
   /// Parts per 100000 (0..100000) to Q0.16. Rounds to nearest.

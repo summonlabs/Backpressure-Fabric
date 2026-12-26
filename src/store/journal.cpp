@@ -5,6 +5,7 @@
 
 #include "backpressure/store/journal.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -96,6 +97,24 @@ void put_u64(std::byte* p, std::uint64_t v) noexcept {
   return b.finish();
 }
 
+[[nodiscard]] std::vector<std::byte> encoded_header() {
+  std::vector<std::byte> header(Journal::kHeaderBytes);
+  std::memcpy(header.data(), Journal::kMagic, 8);
+  put_u16(header.data() + 8, kFormatVersion);
+  put_u16(header.data() + 10, 0);
+  put_u32(header.data() + 12, static_cast<std::uint32_t>(Journal::kHeaderBytes));
+  put_u64(header.data() + 16, 0);
+  put_u32(header.data() + 24, 0);
+  put_u32(header.data() + 28,
+          crc32_update(kHeaderMagicCrcSeed, std::span<const std::byte>(header.data(), 28)));
+  return header;
+}
+
+[[nodiscard]] bool limits_are_usable(const JournalLimits& limits) noexcept {
+  return limits.max_record_bytes >= 16 && limits.max_records != 0 &&
+         limits.max_file_bytes >= Journal::kHeaderBytes;
+}
+
 }  // namespace
 
 Journal::Journal(Journal&& other) noexcept
@@ -105,8 +124,10 @@ Journal::Journal(Journal&& other) noexcept
       records_(std::move(other.records_)),
       stats_(other.stats_),
       file_bytes_(other.file_bytes_),
-      retained_bytes_(other.retained_bytes_) {
+      retained_bytes_(other.retained_bytes_),
+      reopen_needed_(other.reopen_needed_) {
   other.handle_ = nullptr;
+  other.reopen_needed_ = false;
 }
 
 Journal& Journal::operator=(Journal&& other) noexcept {
@@ -119,7 +140,9 @@ Journal& Journal::operator=(Journal&& other) noexcept {
     stats_ = other.stats_;
     file_bytes_ = other.file_bytes_;
     retained_bytes_ = other.retained_bytes_;
+    reopen_needed_ = other.reopen_needed_;
     other.handle_ = nullptr;
+    other.reopen_needed_ = false;
   }
   return *this;
 }
@@ -127,6 +150,7 @@ Journal& Journal::operator=(Journal&& other) noexcept {
 Journal::~Journal() { close(); }
 
 void Journal::close() noexcept {
+  reopen_needed_ = false;
   if (handle_ != nullptr) {
     std::fclose(handle_);
     handle_ = nullptr;
@@ -138,41 +162,73 @@ Status Journal::open_handle(bool for_append) {
     std::fclose(handle_);
     handle_ = nullptr;
   }
-  handle_ = std::fopen(path_.c_str(), for_append ? "r+b" : "rb");
+  handle_ = std::fopen(path_.c_str(), for_append ? fsutil::kOpenUpdate : fsutil::kOpenRead);
   if (handle_ == nullptr) {
     return Status::error(ErrorCode::IoError, "open journal");
   }
   return Status::success();
 }
 
-Status Journal::write_header() {
-  std::byte header[kHeaderBytes] = {};
-  std::memcpy(header, kMagic, 8);
-  put_u16(header + 8, kFormatVersion);
-  put_u16(header + 10, 0);
-  put_u32(header + 12, static_cast<std::uint32_t>(kHeaderBytes));
-  put_u64(header + 16, 0);
-  put_u32(header + 24, 0);
-  const std::uint32_t crc =
-      crc32_update(kHeaderMagicCrcSeed, std::span<const std::byte>(header, 28));
-  put_u32(header + 28, crc);
-  if (std::fwrite(header, 1, kHeaderBytes, handle_) != kHeaderBytes) {
-    return Status::error(ErrorCode::IoError, "write journal header");
+Status Journal::reopen_at_end() {
+  reopen_needed_ = true;
+  BPFAB_TRY(open_handle(true));
+  Status ready = truncate_handle(handle_, file_bytes_);
+  if (ready.ok()) {
+    ready = seek_end(handle_);
   }
-  if (std::fflush(handle_) != 0) {
-    return Status::error(ErrorCode::IoError, "flush journal header");
+  if (!ready.ok()) {
+    std::fclose(handle_);
+    handle_ = nullptr;
+    return ready;
   }
-  file_bytes_ = kHeaderBytes;
+  reopen_needed_ = false;
   return Status::success();
 }
 
-Result<std::size_t> Journal::replay_file() {
+Status Journal::require_handle() {
+  if (handle_ == nullptr && reopen_needed_) {
+    return reopen_at_end();
+  }
+  if (handle_ == nullptr) {
+    return Status::error(ErrorCode::NotReady, "journal closed");
+  }
+  return Status::success();
+}
+
+Result<std::size_t> Journal::replay_file(bool repair) {
+  // A read that fails is not the end of the file: a repair based on it would cut
+  // intact records off.
+  const auto read_failed = [this] { return std::ferror(handle_) != 0; };
   if (std::fseek(handle_, 0, SEEK_SET) != 0) {
     return fail<std::size_t>(ErrorCode::IoError, "seek start");
   }
+  std::error_code size_error;
+  const std::uint64_t file_size =
+      std::filesystem::file_size(std::filesystem::path(path_), size_error);
+  if (size_error) {
+    return fail<std::size_t>(ErrorCode::IoError, "journal size");
+  }
   std::byte header[kHeaderBytes] = {};
-  if (std::fread(header, 1, kHeaderBytes, handle_) != kHeaderBytes) {
-    return fail<std::size_t>(ErrorCode::TruncatedInput, "journal header");
+  const std::size_t header_bytes = std::fread(header, 1, kHeaderBytes, handle_);
+  if (read_failed()) {
+    return fail<std::size_t>(ErrorCode::IoError, "read journal header");
+  }
+  if (header_bytes != kHeaderBytes) {
+    const std::vector<std::byte> complete = encoded_header();
+    if (!repair || std::memcmp(header, complete.data(), header_bytes) != 0) {
+      return fail<std::size_t>(ErrorCode::TruncatedInput, "journal header");
+    }
+    // The creation of the journal was interrupted. Records follow a complete
+    // header only, so none was ever accepted.
+    if (std::fseek(handle_, 0, SEEK_SET) != 0 ||
+        std::fwrite(complete.data(), 1, complete.size(), handle_) != complete.size()) {
+      return fail<std::size_t>(ErrorCode::IoError, "write journal header");
+    }
+    BPFAB_TRY(fsutil::sync_handle(handle_));
+    stats_.repaired = true;
+    stats_.bytes = kHeaderBytes;
+    file_bytes_ = kHeaderBytes;
+    return Result<std::size_t>(kHeaderBytes);
   }
   if (std::memcmp(header, kMagic, 8) != 0) {
     return fail<std::size_t>(ErrorCode::MalformedInput, "journal magic");
@@ -191,6 +247,9 @@ Result<std::size_t> Journal::replay_file() {
   std::vector<std::byte> record_header(kRecordHeaderBytes);
   for (;;) {
     const std::size_t got = std::fread(record_header.data(), 1, kRecordHeaderBytes, handle_);
+    if (read_failed()) {
+      return fail<std::size_t>(ErrorCode::IoError, "read journal record");
+    }
     if (got == 0) {
       break;
     }
@@ -200,16 +259,17 @@ Result<std::size_t> Journal::replay_file() {
     }
     const std::uint32_t length = get_u32(record_header.data());
     const std::uint32_t stored_crc = get_u32(record_header.data() + 4);
-    if (length > limits_.max_record_bytes) {
-      ++stats_.truncated_tail_records;
-      break;
-    }
-    if (records_.size() >= limits_.max_records) {
+    if (length > file_size - offset) {
       ++stats_.truncated_tail_records;
       break;
     }
     std::vector<std::byte> payload(length);
-    if (length > 0 && std::fread(payload.data(), 1, length, handle_) != length) {
+    const std::size_t payload_bytes =
+        length > 0 ? std::fread(payload.data(), 1, length, handle_) : 0u;
+    if (read_failed()) {
+      return fail<std::size_t>(ErrorCode::IoError, "read journal record");
+    }
+    if (payload_bytes != length) {
       ++stats_.truncated_tail_records;
       break;
     }
@@ -223,10 +283,6 @@ Result<std::size_t> Journal::replay_file() {
     JournalRecord record;
     record.sequence = get_u64(record_header.data() + 8);
     const std::uint16_t raw_type = get_u16(record_header.data() + 16);
-    if (raw_type == 0 || raw_type >= static_cast<std::uint16_t>(RecordType::Count)) {
-      ++stats_.truncated_tail_records;
-      break;
-    }
     record.type = static_cast<RecordType>(raw_type);
     record.tick = get_u64(record_header.data() + 20);
     record.epoch = Epoch::from_raw(get_u64(record_header.data() + 28));
@@ -245,6 +301,17 @@ Result<std::size_t> Journal::replay_file() {
       ++stats_.truncated_tail_records;
       break;
     }
+    // From here on the record is intact. One that this configuration or this
+    // build cannot hold is no damage: it is refused and never cut off.
+    if (raw_type == 0 || raw_type >= static_cast<std::uint16_t>(RecordType::Count)) {
+      return fail<std::size_t>(ErrorCode::VersionMismatch, "journal record type", raw_type);
+    }
+    if (length > limits_.max_record_bytes) {
+      return fail<std::size_t>(ErrorCode::LimitExceeded, "journal record bytes", length);
+    }
+    if (records_.size() >= limits_.max_records) {
+      return fail<std::size_t>(ErrorCode::LimitExceeded, "journal records", records_.size());
+    }
     previous = record.chain;
     stats_.sequence = record.sequence;
     record.payload = std::move(payload);
@@ -261,52 +328,71 @@ Result<std::size_t> Journal::replay_file() {
   stats_.chain = previous;
   stats_.bytes = offset;
 
-  std::error_code ec;
-  const auto file_size = std::filesystem::file_size(std::filesystem::path(path_), ec);
-  if (!ec && static_cast<std::uint64_t>(file_size) > offset) {
-    BPFAB_TRY(truncate_handle(handle_, offset));
-    stats_.repaired = true;
+  if (repair) {
+    if (file_size > offset) {
+      BPFAB_TRY(truncate_handle(handle_, offset));
+      BPFAB_TRY(fsutil::sync_handle(handle_));
+      stats_.repaired = true;
+    }
+    BPFAB_TRY(seek_end(handle_));
   }
-  BPFAB_TRY(seek_end(handle_));
   file_bytes_ = offset;
   return Result<std::size_t>(static_cast<std::size_t>(offset));
 }
 
 Result<Journal> Journal::open(const std::string& path, const JournalLimits& limits,
                               bool create_if_missing) {
-  if (limits.max_record_bytes < 16 || limits.max_records == 0 || limits.max_file_bytes < kHeaderBytes) {
+  if (!limits_are_usable(limits)) {
     return fail<Journal>(ErrorCode::InvalidArgument, "journal limits");
   }
-  const bool present = fsutil::exists(path);
-  if (!present && !create_if_missing) {
-    return fail<Journal>(ErrorCode::NotFound, "journal missing");
-  }
-
   Journal journal;
   journal.path_ = path;
   journal.limits_ = limits;
-
-  if (!present) {
-    journal.handle_ = std::fopen(path.c_str(), "w+b");
-    if (journal.handle_ == nullptr) {
-      return fail<Journal>(ErrorCode::IoError, "create journal");
+  errno = 0;
+  Status opened = journal.open_handle(true);
+  if (!opened.ok()) {
+    // Only a file that does not exist is missing. One that cannot be opened at
+    // the moment must not be replaced by an empty journal.
+    if (errno != ENOENT) {
+      return fail<Journal>(opened.code(), opened.context());
     }
-    BPFAB_TRY(journal.write_header());
-  } else {
+    if (!create_if_missing) {
+      return fail<Journal>(ErrorCode::NotFound, "journal missing");
+    }
+    BPFAB_TRY(fsutil::write_file_atomic(path, encoded_header()));
     BPFAB_TRY(journal.open_handle(true));
   }
-  const Result<std::size_t> replayed = journal.replay_file();
+  const Result<std::size_t> replayed = journal.replay_file(true);
   if (!replayed.ok()) {
     return fail<Journal>(replayed.status().code(), replayed.status().context());
   }
   return Result<Journal>(std::move(journal));
 }
 
+Result<Journal> Journal::inspect(const std::string& path, const JournalLimits& limits) {
+  if (!limits_are_usable(limits)) {
+    return fail<Journal>(ErrorCode::InvalidArgument, "journal limits");
+  }
+  Journal journal;
+  journal.path_ = path;
+  journal.limits_ = limits;
+  errno = 0;
+  const Status opened = journal.open_handle(false);
+  if (!opened.ok()) {
+    return errno == ENOENT ? fail<Journal>(ErrorCode::NotFound, "journal missing")
+                           : fail<Journal>(opened.code(), opened.context());
+  }
+  const Result<std::size_t> replayed = journal.replay_file(false);
+  if (!replayed.ok()) {
+    return fail<Journal>(replayed.status().code(), replayed.status().context());
+  }
+  journal.close();
+  return Result<Journal>(std::move(journal));
+}
+
 Status Journal::append(RecordType type, Tick tick, Epoch epoch,
                        std::span<const std::byte> payload) {
-  if (handle_ == nullptr) {
-    return Status::error(ErrorCode::NotReady, "journal closed");
-  }
+  BPFAB_TRY(require_handle());
   if (type == RecordType::Count) {
     return Status::error(ErrorCode::InvalidArgument, "record type");
   }
@@ -343,7 +429,11 @@ Status Journal::append(RecordType type, Tick tick, Epoch epoch,
       crc32(std::span<const std::byte>(buffer.data() + 8, kRecordHeaderBytes - 8u)), payload);
   put_u32(buffer.data() + 4, crc_value);
 
-  if (std::fwrite(buffer.data(), 1, buffer.size(), handle_) != buffer.size()) {
+  // The record leaves the buffer of the C library at once, so that a failure is
+  // seen here and not by a later record.
+  if (std::fwrite(buffer.data(), 1, buffer.size(), handle_) != buffer.size() ||
+      std::fflush(handle_) != 0) {
+    (void)reopen_at_end();
     return Status::error(ErrorCode::IoError, "journal append");
   }
 
@@ -365,10 +455,24 @@ Status Journal::append(RecordType type, Tick tick, Epoch epoch,
   return Status::success();
 }
 
-Status Journal::flush() {
-  if (handle_ == nullptr) {
-    return Status::error(ErrorCode::NotReady, "journal closed");
+Status Journal::append_durable(RecordType type, Tick tick, Epoch epoch,
+                               std::span<const std::byte> payload) {
+  const JournalStats stats = stats_;
+  const std::uint64_t file_bytes = file_bytes_;
+  BPFAB_TRY(append(type, tick, epoch, payload));
+  const Status synced = sync();
+  if (!synced.ok()) {
+    records_.pop_back();
+    retained_bytes_ -= payload.size();
+    stats_ = stats;
+    file_bytes_ = file_bytes;
+    (void)reopen_at_end();
   }
+  return synced;
+}
+
+Status Journal::flush() {
+  BPFAB_TRY(require_handle());
   if (std::fflush(handle_) != 0) {
     return Status::error(ErrorCode::IoError, "journal flush");
   }
@@ -376,27 +480,19 @@ Status Journal::flush() {
 }
 
 Status Journal::sync() {
-  if (handle_ == nullptr) {
-    return Status::error(ErrorCode::NotReady, "journal closed");
-  }
+  BPFAB_TRY(require_handle());
   return fsutil::sync_handle(handle_);
 }
 
 Status Journal::rewrite(const std::vector<JournalRecord>& records) {
+  BPFAB_TRY(require_handle());
   if (records.size() > limits_.max_records) {
     return Status::error(ErrorCode::LimitExceeded, "rewrite records", records.size());
   }
-  std::vector<std::byte> buffer;
-  buffer.resize(kHeaderBytes);
-  std::memcpy(buffer.data(), kMagic, 8);
-  put_u16(buffer.data() + 8, kFormatVersion);
-  put_u16(buffer.data() + 10, 0);
-  put_u32(buffer.data() + 12, static_cast<std::uint32_t>(kHeaderBytes));
-  put_u64(buffer.data() + 16, 0);
-  put_u32(buffer.data() + 24, 0);
-  put_u32(buffer.data() + 28,
-          crc32_update(kHeaderMagicCrcSeed, std::span<const std::byte>(buffer.data(), 28)));
-
+  std::vector<std::byte> buffer = encoded_header();
+  std::vector<JournalRecord> rewritten;
+  rewritten.reserve(records.size());
+  std::size_t retained = 0;
   Digest128 previous{};
   std::uint64_t sequence = 0;
   for (const JournalRecord& record : records) {
@@ -423,26 +519,35 @@ Status Journal::rewrite(const std::vector<JournalRecord>& records) {
     put_u32(p + 4, crc32_update(crc32(std::span<const std::byte>(p + 8, kRecordHeaderBytes - 8u)),
                                 record.payload));
     previous = chain;
+    retained += record.payload.size();
+    rewritten.push_back(record);
+    rewritten.back().sequence = sequence;
+    rewritten.back().chain = chain;
     if (buffer.size() > limits_.max_file_bytes) {
       return Status::error(ErrorCode::LimitExceeded, "rewrite file bytes", buffer.size());
+    }
+    if (retained > limits_.max_retained_bytes) {
+      return Status::error(ErrorCode::LimitExceeded, "rewrite retained bytes", retained);
     }
   }
 
   close();
-  // The previous contents are superseded: the in-memory replay state must be
-  // forgotten before the rewritten file is replayed, otherwise the sequence and
-  // chain checks compare new records against records that no longer exist.
-  records_.clear();
-  stats_ = JournalStats{};
-  retained_bytes_ = 0;
-  file_bytes_ = 0;
-  BPFAB_TRY(fsutil::write_file_atomic(path_, std::span<const std::byte>(buffer.data(), buffer.size())));
-  BPFAB_TRY(open_handle(true));
-  const Result<std::size_t> replayed = replay_file();
-  if (!replayed.ok()) {
-    return replayed.status();
+  const Status written =
+      fsutil::write_file_atomic(path_, std::span<const std::byte>(buffer.data(), buffer.size()));
+  if (!written.ok()) {
+    // The previous journal is still in place and stays in use.
+    (void)reopen_at_end();
+    return written;
   }
-  return Status::success();
+  records_ = std::move(rewritten);
+  stats_ = JournalStats{};
+  stats_.records = records_.size();
+  stats_.bytes = buffer.size();
+  stats_.sequence = sequence;
+  stats_.chain = previous;
+  retained_bytes_ = retained;
+  file_bytes_ = buffer.size();
+  return reopen_at_end();
 }
 
 }  // namespace backpressure

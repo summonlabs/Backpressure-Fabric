@@ -10,6 +10,8 @@
 
 #include <vector>
 #else
+#include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -85,6 +87,17 @@ namespace {
   return out;
 }
 
+#else
+
+/// Waits for the end of \p pid. A signal does not end the wait.
+[[nodiscard]] pid_t reap(pid_t pid, int& status) {
+  pid_t rc = 0;
+  do {
+    rc = ::waitpid(pid, &status, 0);
+  } while (rc < 0 && errno == EINTR);
+  return rc;
+}
+
 #endif
 
 }  // namespace
@@ -93,6 +106,13 @@ Result<ProcessHandle> spawn_process(const std::vector<std::string>& argv,
                                     const SpawnOptions& options) {
   if (argv.empty() || argv[0].empty()) {
     return fail<ProcessHandle>(ErrorCode::InvalidArgument, "empty argv");
+  }
+  for (std::size_t i = 0; i < argv.size(); ++i) {
+    // The system ends an argument at its first null character, and on Windows
+    // every argument behind it as well.
+    if (argv[i].find('\0') != std::string::npos) {
+      return fail<ProcessHandle>(ErrorCode::InvalidArgument, "null character in argv", i);
+    }
   }
 #if defined(_WIN32)
   std::wstring command_line;
@@ -148,14 +168,21 @@ Result<ProcessHandle> spawn_process(const std::vector<std::string>& argv,
     posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
   }
+  if (!options.working_directory.empty()) {
+    const int prepared =
+        posix_spawn_file_actions_addchdir_np(&actions, options.working_directory.c_str());
+    if (prepared != 0) {
+      posix_spawn_file_actions_destroy(&actions);
+      return fail<ProcessHandle>(ErrorCode::IoError, "working directory",
+                                 static_cast<std::uint64_t>(prepared));
+    }
+  }
   pid_t pid = 0;
-  const char* cwd = options.working_directory.empty() ? nullptr : options.working_directory.c_str();
   const int rc = ::posix_spawn(&pid, raw[0], &actions, nullptr, raw.data(), environ);
   posix_spawn_file_actions_destroy(&actions);
   if (rc != 0) {
     return fail<ProcessHandle>(ErrorCode::IoError, "posix_spawn", static_cast<std::uint64_t>(rc));
   }
-  (void)cwd;
   ProcessHandle handle;
   handle.native = reinterpret_cast<void*>(static_cast<std::intptr_t>(pid));
   handle.pid = static_cast<std::uint32_t>(pid);
@@ -179,15 +206,12 @@ Result<bool> process_running(ProcessHandle& handle) {
                     static_cast<std::uint64_t>(::GetLastError()));
 #else
   const pid_t pid = static_cast<pid_t>(reinterpret_cast<std::intptr_t>(handle.native));
-  int status = 0;
-  const pid_t rc = ::waitpid(pid, &status, WNOHANG);
-  if (rc == 0) {
-    return Result<bool>(true);
+  // WNOWAIT leaves the exit code of an ended child to wait_process.
+  siginfo_t info{};
+  if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+    return fail<bool>(ErrorCode::IoError, "waitid", static_cast<std::uint64_t>(errno));
   }
-  if (rc == pid) {
-    return Result<bool>(false);
-  }
-  return fail<bool>(ErrorCode::IoError, "waitpid", static_cast<std::uint64_t>(errno));
+  return Result<bool>(info.si_pid == 0);
 #endif
 }
 
@@ -211,7 +235,7 @@ Result<int> wait_process(ProcessHandle& handle) {
 #else
   const pid_t pid = static_cast<pid_t>(reinterpret_cast<std::intptr_t>(handle.native));
   int status = 0;
-  if (::waitpid(pid, &status, 0) != pid) {
+  if (reap(pid, status) != pid) {
     return fail<int>(ErrorCode::IoError, "waitpid", static_cast<std::uint64_t>(errno));
   }
   handle.native = nullptr;
@@ -228,8 +252,13 @@ Status terminate_process(ProcessHandle& handle) {
   }
 #if defined(_WIN32)
   if (::TerminateProcess(static_cast<HANDLE>(handle.native), 137u) == 0) {
-    return Status::error(ErrorCode::IoError, "TerminateProcess",
-                         static_cast<std::uint64_t>(::GetLastError()));
+    // A child that has already ended on its own cannot be terminated any more,
+    // and need not be.
+    const DWORD code = ::GetLastError();
+    if (::WaitForSingleObject(static_cast<HANDLE>(handle.native), 0) != WAIT_OBJECT_0) {
+      return Status::error(ErrorCode::IoError, "TerminateProcess",
+                           static_cast<std::uint64_t>(code));
+    }
   }
   const DWORD rc = ::WaitForSingleObject(static_cast<HANDLE>(handle.native), INFINITE);
   if (rc != WAIT_OBJECT_0) {
@@ -244,7 +273,9 @@ Status terminate_process(ProcessHandle& handle) {
     return Status::error(ErrorCode::IoError, "kill", static_cast<std::uint64_t>(errno));
   }
   int status = 0;
-  ::waitpid(pid, &status, 0);
+  if (reap(pid, status) != pid) {
+    return Status::error(ErrorCode::IoError, "waitpid", static_cast<std::uint64_t>(errno));
+  }
   handle.native = nullptr;
   return Status::success();
 #endif

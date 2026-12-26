@@ -56,6 +56,27 @@ const char* to_string(SuppressionReason r) noexcept {
   return "Invalid";
 }
 
+void digest_counters(DigestBuilder& b, const EngineCounters& c) noexcept {
+  b.update_u64(c.signals_received);
+  b.update_u64(c.signals_accepted);
+  b.update_u64(c.signals_rejected);
+  b.update_u64(c.signals_idempotent);
+  b.update_u64(c.propagations);
+  b.update_u64(c.nodes_settled);
+  b.update_u64(c.hops_considered);
+  b.update_u64(c.hops_propagated);
+  b.update_u64(c.hops_suppressed);
+  b.update_u64(c.loop_preventions);
+  b.update_u64(c.stale_rejections);
+  b.update_u64(c.fence_rejections);
+  b.update_u64(c.unauthorized_rejections);
+  b.update_u64(c.amplifications);
+  b.update_u64(c.clamps);
+  b.update_u64(c.budget_exhaustions);
+  b.update_u64(c.record_truncations);
+  b.update_u32(c.peak_depth);
+}
+
 void PropagationExplanation::finalize() noexcept {
   DigestBuilder b;
   b.domain(0x80u);
@@ -96,8 +117,10 @@ void PropagationExplanation::finalize() noexcept {
     b.update_u64(s.to.value());
     b.update_u64(s.edge.value());
     b.update_u32(s.depth);
+    b.update_u32(s.count);
     b.update_u8(static_cast<std::uint8_t>(s.reason));
   }
+  digest_counters(b, counters);
   fingerprint = b.finish();
 }
 

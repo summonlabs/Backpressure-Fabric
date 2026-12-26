@@ -15,8 +15,24 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace bpfab_test {
 namespace {
+
+// Several test programs run at the same time, and each removes its own tree at the end.
+std::filesystem::path scratch_root(std::error_code& ec) {
+#if defined(_WIN32)
+  const std::string tag = std::to_string(_getpid());
+#else
+  const std::string tag = std::to_string(getpid());
+#endif
+  return std::filesystem::temp_directory_path(ec) / ("bpfab-tests-" + tag);
+}
 
 std::mutex g_mutex;
 std::atomic<std::uint64_t> g_scratch_counter{0};
@@ -84,8 +100,7 @@ void Context::require_failed(const char* file, int line, const std::string& mess
 std::string make_scratch_directory(const std::string& label) {
   const std::uint64_t counter = g_scratch_counter.fetch_add(1);
   std::error_code ec;
-  const std::filesystem::path base =
-      std::filesystem::temp_directory_path(ec) / "bpfab-tests";
+  const std::filesystem::path base = scratch_root(ec);
   std::filesystem::create_directories(base, ec);
   const std::filesystem::path directory =
       base / (label + "-" + std::to_string(counter));
@@ -104,13 +119,13 @@ void cleanup_scratch() {
   }
   g_scratch_directories.clear();
   std::error_code inner;
-  const std::filesystem::path base =
-      std::filesystem::temp_directory_path(inner) / "bpfab-tests";
+  const std::filesystem::path base = scratch_root(inner);
   std::filesystem::remove_all(base, inner);
 }
 
 int run_all(int argc, char** argv) {
   std::vector<std::string> filters;
+  std::string single;
   bool list_only = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -118,12 +133,17 @@ int run_all(int argc, char** argv) {
       list_only = true;
     } else if (arg.rfind("--filter=", 0) == 0) {
       filters.push_back(arg.substr(9));
+    } else if (arg == "--case" && i + 1 < argc) {
+      single = argv[++i];
     }
   }
 
   std::vector<TestCase> selected;
   for (const TestCase& test : registry()) {
     const std::string full = test.suite + "." + test.name;
+    if (!single.empty() && full != single) {
+      continue;
+    }
     if (filters.empty()) {
       selected.push_back(test);
       continue;
@@ -174,7 +194,8 @@ int run_all(int argc, char** argv) {
   std::printf("\n%zu passed, %zu failed, %d checks, %d failures\n", passed, failed,
               context().checks, context().failures);
   std::fflush(stdout);
-  return failed == 0 ? 0 : 1;
+  // A selection that matches nothing has proven nothing.
+  return failed == 0 && (single.empty() || !selected.empty()) ? 0 : 1;
 }
 
 }  // namespace bpfab_test

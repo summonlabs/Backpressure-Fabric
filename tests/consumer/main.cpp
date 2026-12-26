@@ -144,7 +144,8 @@ int main() {
   bench.cases.push_back(cases.front());
   bench.cases.front().iterations = 1;
   const Result<std::vector<BenchResult>> measured = run_benchmark(bench);
-  if (!measured.ok() || measured.value().empty() || !measured.value().front().synthetic) {
+  if (!measured.ok() || measured.value().empty() || !measured.value().front().synthetic ||
+      !measured.value().front().valid || measured.value().front().completed_propagations != 1u) {
     return fail("benchmark");
   }
   std::printf("synthetic benchmark ok: %llu completed propagations\n",

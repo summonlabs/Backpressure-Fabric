@@ -187,6 +187,8 @@ class WorkerPool {
 
  private:
   void worker_loop();
+  /// Joins the workers. A second caller waits until the first has joined them.
+  [[nodiscard]] Status stop(bool discard);
 
   mutable std::mutex mutex_;
   std::condition_variable work_available_;
@@ -272,8 +274,14 @@ class Fabric {
 
  private:
   [[nodiscard]] Result<PropagationOutcome> publish_locked(const PressureSignal& signal, Tick now,
-                                                          bool durable_intent,
                                                           const std::atomic<bool>* cancel_flag);
+  /// Save a planned propagation, then apply it to the ledger. A refusal leaves
+  /// the ledger as it was.
+  [[nodiscard]] Result<PropagationOutcome> commit_locked(const EngineContext& ctx,
+                                                         PropagationRequest& request,
+                                                         const PropagationOutcome& planned);
+  /// Remember that this incarnation was superseded or retired.
+  void end_incarnation_locked(SourceId source, const Incarnation& incarnation);
   [[nodiscard]] Status flush_locked(Tick now);
   [[nodiscard]] Status journal_compaction_locked(Tick now);
   void complete_ticket(TicketId id, PublishTicket ticket);
@@ -288,6 +296,9 @@ class Fabric {
   PropagationLedger ledger_{};
   FenceTable fences_{};
   std::unordered_map<SourceId, PublisherRecord> publishers_{};
+  /// Superseded and retired incarnations, one entry per source and boot with the
+  /// highest sequence. None of them is accepted again.
+  std::unordered_map<SourceId, std::vector<Incarnation>> ended_incarnations_{};
   std::vector<ResourceId> revalidation_{};
   Incarnation incarnation_{};
   Epoch epoch_{};
@@ -296,7 +307,11 @@ class Fabric {
   std::uint64_t policies_installed_ = 0;
   std::uint64_t signals_accepted_ = 0;
   std::uint64_t signals_rejected_ = 0;
+  /// Journal records that the last compaction had to keep.
+  std::size_t compacted_records_ = 0;
   std::atomic<bool> shutting_down_{false};
+  /// Set once the footprint is saved and the ledger is empty.
+  bool shutdown_complete_ = false;
 
   WorkerPool pool_{};
   mutable std::mutex ticket_mutex_;

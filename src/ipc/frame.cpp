@@ -7,6 +7,9 @@
 
 #include "backpressure/core/digest.hpp"
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -16,9 +19,10 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -28,9 +32,11 @@ namespace {
 
 #if defined(_WIN32)
 using NativeSocket = SOCKET;
+using AddressLength = int;
 constexpr NativeSocket kBadSocket = INVALID_SOCKET;
 #else
 using NativeSocket = int;
+using AddressLength = socklen_t;
 constexpr NativeSocket kBadSocket = -1;
 #endif
 
@@ -66,6 +72,50 @@ void close_native(std::uintptr_t handle) noexcept {
   return code == WSAEWOULDBLOCK || code == WSAETIMEDOUT;
 #else
   return code == EAGAIN || code == EWOULDBLOCK || code == EINTR;
+#endif
+}
+
+/// A child process inherits no socket of its parent. It would hold the port of a
+/// closed listener, and the peer of a closed connection would never see its end.
+void keep_from_children(NativeSocket s) noexcept {
+#if defined(_WIN32)
+  ::SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0);
+#else
+  ::fcntl(s, F_SETFD, FD_CLOEXEC);
+#endif
+}
+
+/// Positive when \p s became readable, zero when the time is over, negative on
+/// failure.
+[[nodiscard]] int wait_until_readable(NativeSocket s, std::uint32_t milliseconds) {
+#if defined(_WIN32)
+  fd_set read_set;
+  FD_ZERO(&read_set);
+  FD_SET(s, &read_set);
+  timeval tv{};
+  tv.tv_sec = static_cast<long>(milliseconds / 1000u);
+  tv.tv_usec = static_cast<long>((milliseconds % 1000u) * 1000u);
+  return ::select(0, &read_set, nullptr, nullptr, &tv);
+#else
+  // poll instead of select: a descriptor above FD_SETSIZE does not fit into an
+  // fd_set. A signal does not shorten the wait.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+  for (;;) {
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    const auto slice = std::clamp<std::chrono::milliseconds::rep>(left.count(), 0, 60000);
+    pollfd entry{};
+    entry.fd = s;
+    entry.events = POLLIN;
+    const int rc = ::poll(&entry, 1, static_cast<int>(slice));
+    if (rc > 0 || (rc < 0 && errno != EINTR)) {
+      return rc;
+    }
+    if (rc == 0 && std::chrono::steady_clock::now() >= deadline) {
+      return 0;
+    }
+  }
 #endif
 }
 
@@ -165,16 +215,19 @@ Status SocketRuntime::ensure_initialised() {
 }
 
 Status encode_frame(const Frame& frame, std::vector<std::byte>& out, std::size_t max_payload) {
-  if (frame.type == MessageType::Count) {
-    return Status::error(ErrorCode::InvalidArgument, "frame type");
+  // Exactly the types the decoder accepts.
+  const std::uint16_t raw_type = static_cast<std::uint16_t>(frame.type);
+  if (raw_type == 0 || raw_type >= static_cast<std::uint16_t>(MessageType::Count)) {
+    return Status::error(ErrorCode::InvalidArgument, "frame type", raw_type);
   }
-  if (frame.payload.size() > max_payload) {
+  if (frame.payload.size() > max_payload ||
+      frame.payload.size() > 0xFFFFFFFFu) {
     return Status::error(ErrorCode::OversizedInput, "frame payload", frame.payload.size());
   }
   out.resize(kFrameHeaderBytes + frame.payload.size());
   put_u32(out.data(), kFrameMagic);
   put_u16(out.data() + 4, kFrameVersion);
-  put_u16(out.data() + 6, static_cast<std::uint16_t>(frame.type));
+  put_u16(out.data() + 6, raw_type);
   put_u32(out.data() + 8, frame.flags);
   put_u32(out.data() + 12, static_cast<std::uint32_t>(frame.payload.size()));
   put_u32(out.data() + 16,
@@ -234,7 +287,8 @@ Result<Frame> decode_frame(std::span<const std::byte> bytes, std::size_t max_pay
   return Result<Frame>(std::move(frame));
 }
 
-Connection::Connection(Connection&& other) noexcept : socket_(other.socket_) {
+Connection::Connection(Connection&& other) noexcept
+    : socket_(other.socket_), framing_lost_(other.framing_lost_) {
   other.socket_ = kInvalidSocketHandle;
 }
 
@@ -242,6 +296,7 @@ Connection& Connection::operator=(Connection&& other) noexcept {
   if (this != &other) {
     (void)close();
     socket_ = other.socket_;
+    framing_lost_ = other.framing_lost_;
     other.socket_ = kInvalidSocketHandle;
   }
   return *this;
@@ -282,6 +337,7 @@ Result<Connection> Connection::connect_loopback(std::uint16_t port) {
     return fail<Connection>(ErrorCode::IoError, "socket create",
                             static_cast<std::uint64_t>(last_socket_error()));
   }
+  keep_from_children(s);
   int nodelay = 1;
   ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
                static_cast<int>(sizeof(nodelay)));
@@ -302,6 +358,15 @@ Result<Frame> Connection::receive(std::size_t max_payload) {
   if (!valid()) {
     return fail<Frame>(ErrorCode::NotReady, "connection closed");
   }
+  if (framing_lost_) {
+    return fail<Frame>(ErrorCode::NotReady, "frame boundary lost by an earlier failure");
+  }
+  Result<Frame> received = receive_frame(max_payload);
+  framing_lost_ = !received.ok();
+  return received;
+}
+
+Result<Frame> Connection::receive_frame(std::size_t max_payload) {
   std::byte header[kFrameHeaderBytes] = {};
   BPFAB_TRY(recv_all(to_native(socket_), header, kFrameHeaderBytes));
   MessageType type = MessageType::Hello;
@@ -329,18 +394,7 @@ Result<bool> Connection::wait_readable(std::uint32_t milliseconds) {
   if (!valid()) {
     return fail<bool>(ErrorCode::NotReady, "connection closed");
   }
-  const NativeSocket s = to_native(socket_);
-  fd_set read_set;
-  FD_ZERO(&read_set);
-  FD_SET(s, &read_set);
-  timeval tv{};
-  tv.tv_sec = static_cast<long>(milliseconds / 1000u);
-  tv.tv_usec = static_cast<long>((milliseconds % 1000u) * 1000u);
-#if defined(_WIN32)
-  const int rc = ::select(0, &read_set, nullptr, nullptr, &tv);
-#else
-  const int rc = ::select(s + 1, &read_set, nullptr, nullptr, &tv);
-#endif
+  const int rc = wait_until_readable(to_native(socket_), milliseconds);
   if (rc < 0) {
     return fail<bool>(ErrorCode::IoError, "select");
   }
@@ -369,7 +423,7 @@ Result<std::string> Connection::peer_address() const {
     return fail<std::string>(ErrorCode::NotReady, "connection closed");
   }
   sockaddr_storage storage{};
-  int length = static_cast<int>(sizeof(storage));
+  auto length = static_cast<AddressLength>(sizeof(storage));
   if (::getpeername(to_native(socket_), reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
     return fail<std::string>(ErrorCode::IoError, "getpeername");
   }
@@ -415,6 +469,7 @@ Result<Listener> Listener::bind_loopback(std::uint16_t port) {
     return fail<Listener>(ErrorCode::IoError, "socket create",
                           static_cast<std::uint64_t>(last_socket_error()));
   }
+  keep_from_children(s);
   int reuse = 1;
 #if defined(_WIN32)
   // SO_REUSEADDR on Windows lets a second socket bind a port that is still
@@ -444,7 +499,7 @@ Result<Listener> Listener::bind_loopback(std::uint16_t port) {
     return fail<Listener>(ErrorCode::IoError, "listen", static_cast<std::uint64_t>(code));
   }
   sockaddr_in bound{};
-  int length = static_cast<int>(sizeof(bound));
+  auto length = static_cast<AddressLength>(sizeof(bound));
   if (::getsockname(s, reinterpret_cast<sockaddr*>(&bound), &length) != 0) {
     close_native(static_cast<std::uintptr_t>(s));
     return fail<Listener>(ErrorCode::IoError, "getsockname");
@@ -459,11 +514,17 @@ Result<Connection> Listener::accept_one() {
   if (!valid()) {
     return fail<Connection>(ErrorCode::NotReady, "listener closed");
   }
-  const NativeSocket s = ::accept(to_native(socket_), nullptr, nullptr);
+  NativeSocket s = ::accept(to_native(socket_), nullptr, nullptr);
+#if !defined(_WIN32)
+  while (s == kBadSocket && errno == EINTR) {
+    s = ::accept(to_native(socket_), nullptr, nullptr);
+  }
+#endif
   if (s == kBadSocket) {
     return fail<Connection>(ErrorCode::IoError, "accept",
                             static_cast<std::uint64_t>(last_socket_error()));
   }
+  keep_from_children(s);
   int nodelay = 1;
   ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
                static_cast<int>(sizeof(nodelay)));
@@ -474,18 +535,7 @@ Result<Connection> Listener::accept_within(std::uint32_t milliseconds) {
   if (!valid()) {
     return fail<Connection>(ErrorCode::NotReady, "listener closed");
   }
-  const NativeSocket s = to_native(socket_);
-  fd_set read_set;
-  FD_ZERO(&read_set);
-  FD_SET(s, &read_set);
-  timeval tv{};
-  tv.tv_sec = static_cast<long>(milliseconds / 1000u);
-  tv.tv_usec = static_cast<long>((milliseconds % 1000u) * 1000u);
-#if defined(_WIN32)
-  const int rc = ::select(0, &read_set, nullptr, nullptr, &tv);
-#else
-  const int rc = ::select(s + 1, &read_set, nullptr, nullptr, &tv);
-#endif
+  const int rc = wait_until_readable(to_native(socket_), milliseconds);
   if (rc < 0) {
     return fail<Connection>(ErrorCode::IoError, "select accept");
   }

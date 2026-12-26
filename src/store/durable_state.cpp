@@ -174,11 +174,13 @@ Result<DurableStore> DurableStore::open(const DurableConfig& config) {
   if (config.journal_limits.max_record_bytes < kMaxJournalPayload) {
     return fail<DurableStore>(ErrorCode::InvalidArgument, "journal record bound below payload bound");
   }
+  if (config.max_lineages == 0) {
+    return fail<DurableStore>(ErrorCode::InvalidArgument, "durable lineage capacity");
+  }
   BPFAB_TRY(fsutil::ensure_directory(config.directory));
 
   DurableStore store;
   store.config_ = config;
-  store.state_.stale_temp_files_removed = fsutil::remove_stale_temp_files(config.directory);
 
   // One writer per state directory, enforced by the operating system.
   const std::filesystem::path lock_path =
@@ -189,10 +191,29 @@ Result<DurableStore> DurableStore::open(const DurableConfig& config) {
     return fail<DurableStore>(acquired.status().code(), acquired.status().context());
   }
   store.lock_ = std::move(acquired).value();
+  // Only the owner may do this: a temporary file of a running owner is not stale.
+  store.state_.stale_temp_files_removed = fsutil::remove_stale_temp_files(config.directory);
 
   const std::filesystem::path path =
       std::filesystem::path(config.directory) / std::filesystem::path(config.journal_name);
   Result<Journal> opened = Journal::open(path.string(), config.journal_limits, true);
+  if (!opened.ok()) {
+    return fail<DurableStore>(opened.status().code(), opened.status().context());
+  }
+  store.journal_ = std::move(opened).value();
+  BPFAB_TRY(store.replay());
+  return Result<DurableStore>(std::move(store));
+}
+
+Result<DurableStore> DurableStore::inspect(const DurableConfig& config) {
+  if (config.directory.empty() || config.max_lineages == 0) {
+    return fail<DurableStore>(ErrorCode::InvalidArgument, "durable directory");
+  }
+  DurableStore store;
+  store.config_ = config;
+  const std::filesystem::path path =
+      std::filesystem::path(config.directory) / std::filesystem::path(config.journal_name);
+  Result<Journal> opened = Journal::inspect(path.string(), config.journal_limits);
   if (!opened.ok()) {
     return fail<DurableStore>(opened.status().code(), opened.status().context());
   }
@@ -271,8 +292,8 @@ Status DurableStore::apply_record(const JournalRecord& record) {
       }
       if (!replaced) {
         if (state_.fences.size() >= FenceTable::kMaxFences) {
-          return Status::error(ErrorCode::LimitExceeded, "recovered fences",
-                               state_.fences.size());
+          // Earlier builds saved a fence before they refused it for lack of room.
+          return Status::success();
         }
         state_.fences.push_back(fence);
       }
@@ -394,9 +415,8 @@ Status DurableStore::establish_epoch(Tick now) {
   ByteWriter writer(32);
   BPFAB_TRY(writer.u64(next.value()));
   payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::Epoch, now, next,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::Epoch, now, next,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   state_.previous_epoch = state_.epoch;
   state_.epoch = next;
   return Status::success();
@@ -416,9 +436,8 @@ Status DurableStore::record_boot(const Incarnation& incarnation, Tick now) {
   BPFAB_TRY(writer.u32(incarnation.index));
   BPFAB_TRY(writer.u64(incarnation.seq));
   const std::vector<std::byte> payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::Boot, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::Boot, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   state_.boot = incarnation.boot;
   state_.incarnation = incarnation;
   state_.boot_recorded = true;
@@ -440,9 +459,8 @@ Status DurableStore::persist_policy(const PropagationPolicy& policy, Tick now) {
   }
   std::vector<std::byte> payload;
   BPFAB_TRY(serialize_policy(policy, payload, config_.journal_limits.max_record_bytes));
-  BPFAB_TRY(journal_.append(RecordType::Policy, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::Policy, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   state_.policy = policy;
   state_.has_policy = true;
   return Status::success();
@@ -459,9 +477,8 @@ Status DurableStore::bind_topology(Digest128 digest, Generation generation, Tick
   BPFAB_TRY(writer.digest(digest));
   BPFAB_TRY(writer.u64(generation.value()));
   const std::vector<std::byte> payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::TopologyBinding, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::TopologyBinding, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   state_.topology_digest = digest;
   state_.topology_generation = generation;
   state_.has_topology_binding = true;
@@ -473,26 +490,21 @@ Status DurableStore::put_fence(const Fence& fence, Tick now) {
   if (!state_.epoch.known()) {
     return Status::error(ErrorCode::NotReady, "epoch not established");
   }
+  const auto known = std::find_if(state_.fences.begin(), state_.fences.end(),
+                                  [&fence](const Fence& f) { return f.id == fence.id; });
+  if (known == state_.fences.end() && state_.fences.size() >= FenceTable::kMaxFences) {
+    return Status::error(ErrorCode::LimitExceeded, "fence capacity", state_.fences.size());
+  }
   std::vector<std::byte> payload;
   BPFAB_TRY(serialize_fence(fence, payload));
   if (payload.size() > config_.journal_limits.max_record_bytes) {
     return Status::error(ErrorCode::OversizedInput, "fence record", payload.size());
   }
-  BPFAB_TRY(journal_.append(RecordType::FencePut, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
-  bool replaced = false;
-  for (Fence& existing : state_.fences) {
-    if (existing.id == fence.id) {
-      existing = fence;
-      replaced = true;
-      break;
-    }
-  }
-  if (!replaced) {
-    if (state_.fences.size() >= FenceTable::kMaxFences) {
-      return Status::error(ErrorCode::LimitExceeded, "fence capacity", state_.fences.size());
-    }
+  BPFAB_TRY(journal_.append_durable(RecordType::FencePut, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
+  if (known != state_.fences.end()) {
+    *known = fence;
+  } else {
     state_.fences.push_back(fence);
   }
   return Status::success();
@@ -510,9 +522,8 @@ Status DurableStore::remove_fence(FenceId id, Tick now) {
   ByteWriter writer(16);
   BPFAB_TRY(writer.u64(id.value()));
   const std::vector<std::byte> payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::FenceRemove, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::FenceRemove, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   const auto live = std::find_if(state_.fences.begin(), state_.fences.end(),
                                  [id](const Fence& f) { return f.id == id; });
   if (live != state_.fences.end()) {
@@ -543,22 +554,22 @@ Status DurableStore::request_revalidation(ResourceId resource, Tick now) {
   if (!state_.epoch.known()) {
     return Status::error(ErrorCode::NotReady, "epoch not established");
   }
+  if (std::find(state_.revalidation_required.begin(), state_.revalidation_required.end(),
+                resource) != state_.revalidation_required.end()) {
+    return Status::success();
+  }
+  if (state_.revalidation_required.size() >= config_.max_footprint_entries) {
+    ++state_.footprint_overflow;
+    return Status::error(ErrorCode::LimitExceeded, "revalidation footprint",
+                         state_.revalidation_required.size());
+  }
   ByteWriter writer(16);
   BPFAB_TRY(writer.u8(kRevalidationRequest));
   BPFAB_TRY(writer.u64(resource.value()));
   const std::vector<std::byte> payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::Revalidation, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
-  if (std::find(state_.revalidation_required.begin(), state_.revalidation_required.end(),
-                resource) == state_.revalidation_required.end()) {
-    if (state_.revalidation_required.size() >= config_.max_footprint_entries) {
-      ++state_.footprint_overflow;
-      return Status::error(ErrorCode::LimitExceeded, "revalidation footprint",
-                           state_.revalidation_required.size());
-    }
-    state_.revalidation_required.push_back(resource);
-  }
+  BPFAB_TRY(journal_.append_durable(RecordType::Revalidation, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
+  state_.revalidation_required.push_back(resource);
   return Status::success();
 }
 
@@ -570,9 +581,8 @@ Status DurableStore::clear_revalidation(ResourceId resource, Tick now) {
   BPFAB_TRY(writer.u8(kRevalidationClear));
   BPFAB_TRY(writer.u64(resource.value()));
   const std::vector<std::byte> payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::Revalidation, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::Revalidation, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   const auto it = std::find(state_.revalidation_required.begin(),
                             state_.revalidation_required.end(), resource);
   if (it != state_.revalidation_required.end()) {
@@ -601,15 +611,14 @@ Status DurableStore::record_pressure_footprint(
     BPFAB_TRY(writer.u64(entry.second.value()));
   }
   const std::vector<std::byte> payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::Revalidation, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::Revalidation, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   for (const auto& entry : entries) {
     if (std::find(state_.revalidation_required.begin(), state_.revalidation_required.end(),
                   entry.second) == state_.revalidation_required.end()) {
       if (state_.revalidation_required.size() >= config_.max_footprint_entries) {
         ++state_.footprint_overflow;
-        break;
+        continue;
       }
       state_.revalidation_required.push_back(entry.second);
     }
@@ -631,9 +640,8 @@ Status DurableStore::begin_attempt(AttemptId id, Tick now) {
   ByteWriter writer(16);
   BPFAB_TRY(writer.u64(id.value()));
   const std::vector<std::byte> payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::AttemptBegin, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::AttemptBegin, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   open_attempts_.push_back(id);
   state_.attempts_open = open_attempts_.size();
   return Status::success();
@@ -647,9 +655,8 @@ Status DurableStore::commit_attempt(AttemptId id, Tick now) {
   ByteWriter writer(16);
   BPFAB_TRY(writer.u64(id.value()));
   const std::vector<std::byte> payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::AttemptCommit, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::AttemptCommit, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   const auto live = std::find(open_attempts_.begin(), open_attempts_.end(), id);
   if (live != open_attempts_.end()) {
     open_attempts_.erase(live);
@@ -668,9 +675,8 @@ Status DurableStore::abort_attempt(AttemptId id, Tick now) {
   ByteWriter writer(16);
   BPFAB_TRY(writer.u64(id.value()));
   const std::vector<std::byte> payload = writer.take();
-  BPFAB_TRY(journal_.append(RecordType::AttemptAbort, now, state_.epoch,
-                            std::span<const std::byte>(payload.data(), payload.size())));
-  BPFAB_TRY(journal_.sync());
+  BPFAB_TRY(journal_.append_durable(RecordType::AttemptAbort, now, state_.epoch,
+                                    std::span<const std::byte>(payload.data(), payload.size())));
   const auto live = std::find(open_attempts_.begin(), open_attempts_.end(), id);
   if (live != open_attempts_.end()) {
     open_attempts_.erase(live);

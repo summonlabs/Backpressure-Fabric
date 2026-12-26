@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <span>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -411,7 +412,9 @@ BPFAB_TEST(store, an_atomic_write_waits_for_a_reader_to_close) {
   std::string stored;
   {
     std::ifstream in(path, std::ios::binary);
-    stored.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    stored = buffer.str();
   }
   BPFAB_CHECK(reader_opened);
   // The write is not lost because a reader had the file open for a moment.

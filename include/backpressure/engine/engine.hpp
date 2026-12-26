@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -108,7 +109,14 @@ class PropagationLedger {
   [[nodiscard]] ApplicationRecord application(SourceId source, ResourceId resource) const;
   [[nodiscard]] Status record_application(SourceId source, ResourceId resource, Magnitude m,
                                           Tick tick);
+  /// Whether \p fresh further applications fit. Asked before anything is
+  /// written, so that a refused propagation leaves no part of itself behind. A
+  /// refusal is counted unless it only answers a plan.
+  [[nodiscard]] Status reserve_applications(std::size_t fresh, bool plan_only);
+  /// Forget an application whose pressure has recovered completely.
+  void release_application(SourceId source, ResourceId resource);
   [[nodiscard]] std::size_t application_count() const noexcept { return applications_.size(); }
+  [[nodiscard]] std::size_t application_capacity() const noexcept { return application_capacity_; }
   [[nodiscard]] std::uint64_t application_rejections() const noexcept {
     return application_rejections_;
   }
@@ -117,6 +125,7 @@ class PropagationLedger {
   [[nodiscard]] DampingRecord damping(ResourceId target, EdgeId edge) const;
   [[nodiscard]] Status record_damping(ResourceId target, EdgeId edge, Magnitude m, Tick tick);
   [[nodiscard]] std::size_t damping_count() const noexcept { return damping_.size(); }
+  [[nodiscard]] std::size_t damping_capacity() const noexcept { return damping_capacity_; }
   [[nodiscard]] std::uint64_t damping_rejections() const noexcept { return damping_rejections_; }
 
   /// Visit every recorded (source, resource) application. Order is unspecified;
@@ -125,6 +134,22 @@ class PropagationLedger {
   void for_each_application(Fn&& fn) const {
     for (const auto& pair : applications_) {
       fn(pair.first, pair.second);
+    }
+  }
+
+  /// Visit every recorded damping entry, in unspecified order.
+  template <class Fn>
+  void for_each_damping(Fn&& fn) const {
+    for (const auto& pair : damping_) {
+      fn(pair.first, pair.second);
+    }
+  }
+
+  /// Forget every damping entry for which \p spent returns true.
+  template <class Fn>
+  void release_damping_if(Fn&& spent) {
+    for (auto it = damping_.begin(); it != damping_.end();) {
+      it = spent(it->first, it->second) ? damping_.erase(it) : std::next(it);
     }
   }
 

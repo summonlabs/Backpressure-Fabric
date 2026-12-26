@@ -37,6 +37,18 @@
 
 namespace backpressure::fsutil {
 
+// Modes for std::fopen whose handle no child process inherits. A child that
+// outlives its parent would otherwise keep the files of the store open.
+#if defined(_WIN32)
+inline constexpr const char* kOpenRead = "rbN";
+inline constexpr const char* kOpenUpdate = "r+bN";
+inline constexpr const char* kOpenCreate = "wbN";
+#else
+inline constexpr const char* kOpenRead = "rbe";
+inline constexpr const char* kOpenUpdate = "r+be";
+inline constexpr const char* kOpenCreate = "wbe";
+#endif
+
 /// Explicit durability barrier for a file handle.
 [[nodiscard]] inline Status sync_handle(std::FILE* f) {
   if (std::fflush(f) != 0) {
@@ -107,7 +119,7 @@ namespace backpressure::fsutil {
 [[nodiscard]] inline Status write_file_atomic(const std::string& path,
                                               std::span<const std::byte> bytes) {
   const std::string temp = path + ".tmp";
-  std::FILE* f = std::fopen(temp.c_str(), "wb");
+  std::FILE* f = std::fopen(temp.c_str(), kOpenCreate);
   if (f == nullptr) {
     return Status::error(ErrorCode::IoError, "open temp for write");
   }
@@ -136,10 +148,12 @@ namespace backpressure::fsutil {
       break;
     }
 #if defined(_WIN32)
-    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION. The
+    // GNU library reports the first as EACCES and the other two as EIO.
     std::error_code kind;
-    const bool transient = ec.category() == std::system_category() &&
-                           (ec.value() == 5 || ec.value() == 32 || ec.value() == 33) &&
+    const bool transient = ((ec.category() == std::system_category() &&
+                             (ec.value() == 5 || ec.value() == 32 || ec.value() == 33)) ||
+                            ec == std::errc::permission_denied || ec == std::errc::io_error) &&
                            !std::filesystem::is_directory(std::filesystem::path(path), kind);
 #else
     const bool transient = false;
@@ -228,7 +242,7 @@ inline Result<ExclusiveLock> ExclusiveLock::acquire(const std::string& path) {
   ExclusiveLock lock;
 #if defined(_WIN32)
   int descriptor = -1;
-  const errno_t rc = ::_sopen_s(&descriptor, path.c_str(), _O_CREAT | _O_RDWR | _O_BINARY,
+  const errno_t rc = ::_sopen_s(&descriptor, path.c_str(), _O_CREAT | _O_RDWR | _O_BINARY | _O_NOINHERIT,
                                 _SH_DENYRW, _S_IREAD | _S_IWRITE);
   if (rc != 0 || descriptor < 0) {
     return fail<ExclusiveLock>(ErrorCode::Conflict, "durable store already open",
@@ -236,7 +250,7 @@ inline Result<ExclusiveLock> ExclusiveLock::acquire(const std::string& path) {
   }
   lock.descriptor_ = descriptor;
 #else
-  const int descriptor = ::open(path.c_str(), O_CREAT | O_RDWR, 0644);
+  const int descriptor = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
   if (descriptor < 0) {
     return fail<ExclusiveLock>(ErrorCode::IoError, "open lock file");
   }

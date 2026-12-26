@@ -127,6 +127,9 @@ struct AuthorityVector {
     if (!epoch.known()) {
       return Status::error(ErrorCode::Unauthorized, "authority epoch unbound");
     }
+    if (scope.count > AuthorityScope::kMaxEntries) {
+      return Status::error(ErrorCode::LimitExceeded, "authority scope", scope.count);
+    }
     if (level == AuthorityLevel::Scoped && scope.empty()) {
       return Status::error(ErrorCode::Unauthorized, "scoped authority without scope");
     }
